@@ -131,6 +131,33 @@ cargo tauri build
 
 ---
 
+## 🧪 Automated Verification & Subsystem Scripts
+
+Nexus Net provides automated verification scripts and integration test harnesses for continuous integration and host validation:
+
+### Linux Subsystem Verification (`scripts/verify_subsystems.sh`)
+Automates physical interface discovery, UDP query synthesis, $N=30$ sliding window math, route scoring, transient `nftables` lifecycle in an unprivileged Linux user/network namespace (`unshare -r -n`), and fail-safe watchdog release:
+
+```bash
+# Run full automated verification runner
+./scripts/verify_subsystems.sh
+
+# Run simulation mode without network mutation
+./scripts/verify_subsystems.sh --dry-run
+```
+
+### Windows Subsystem Verification (`scripts/verify_subsystems.ps1`)
+PowerShell runner verifying adapter enumeration via `Get-NetAdapter`, 48-byte UDP query synthesis, route scoring, Windows Filtering Platform (WFP) dynamic session simulation (`FWPM_SESSION_FLAG_DYNAMIC`), and watchdog release:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\verify_subsystems.ps1
+```
+
+### Unprivileged Namespace Testing
+In CI and non-root environments, `unshare -r -n` allows testing real Linux `nftables` creation, JSON AST inspection (`nft -j`), and teardown without requiring `sudo` or host capability escalation.
+
+---
+
 ## 📂 Project Structure
 
 ```text
