@@ -183,6 +183,82 @@ async function runTests() {
   console.log('4. ADVERSARIAL STRESS TESTING: Dual-Mode IPC Mock Bridge');
   console.log('====================================================');
 
+  // Milestone 14 (Item 23): Simulated Node.js test double for Tauri IPC environment
+  // Injects simulated window.__TAURI__ for headless adversarial testing of frontend IPC callers
+  global.window = global.window || {};
+  global.window.__TAURI__ = {
+    core: {
+      invoke: async (command, args = {}) => {
+        const safeArgs = args || {};
+        switch (command) {
+          case 'get_network_adapters':
+            return [
+              { id: 'eth0', name: 'Ethernet', current_metric: 25, link_speed_mbps: 1000 },
+              { id: 'wlan0', name: 'Wi-Fi', current_metric: 10, link_speed_mbps: 512 },
+              { id: 'usb0', name: 'USB tethering', current_metric: 35, link_speed_mbps: 312 }
+            ];
+          case 'get_live_metrics':
+            return {
+              'Wi-Fi': { latency_ms: 9.2, jitter_ms: 1.1, packet_loss_pct: 0.0, throughput_mbps: 512.0 },
+              'Ethernet': { latency_ms: 21.0, jitter_ms: 2.4, packet_loss_pct: 0.0, throughput_mbps: 1000.0 }
+            };
+          case 'evaluate_optimal_route': {
+            const goal = safeArgs.goal || safeArgs.optimization_goal || 'latency';
+            return {
+              recommended_adapter: goal === 'throughput' ? 'Ethernet' : 'Wi-Fi',
+              confidence_score: 85,
+              explanation: 'Optimal route evaluated.'
+            };
+          }
+          case 'apply_preferred_route': {
+            const adapter = safeArgs.adapter_name || safeArgs.adapterName || 'Wi-Fi';
+            return {
+              success: true,
+              active_preferred: adapter,
+              assigned_metric: 5
+            };
+          }
+          case 'set_gaming_lockdown':
+            return {
+              status: 'active',
+              active: true,
+              watchdog_lease_seconds: 900,
+              rules_applied: 7
+            };
+          case 'emergency_unlock':
+            return {
+              cleared: true,
+              success: true,
+              rules_flushed: 7
+            };
+          default:
+            throw new Error(`Unknown command: ${command}`);
+        }
+      }
+    },
+    event: {
+      listen: async (event, callback) => {
+        if (event === 'telemetry://tick') {
+          const interval = setInterval(() => {
+            callback({
+              payload: {
+                adapter: 'Wi-Fi',
+                latency: 18.2,
+                jitter: 1.5,
+                loss: 0.0,
+                bytes_rx_sec: 10240,
+                bytes_tx_sec: 2048,
+                timestamp: Date.now()
+              }
+            });
+          }, 1000);
+          return () => clearInterval(interval);
+        }
+        return () => {};
+      }
+    }
+  };
+
   // Test 13: Standard commands invocation
   {
     const adapters = await invoke('get_network_adapters');

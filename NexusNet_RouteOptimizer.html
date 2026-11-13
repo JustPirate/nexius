@@ -1,11 +1,31 @@
+<!--
+  =============================================================================
+  NEXUS NET — STANDALONE DESIGN-TIME UI PROTOTYPE (MOCKUP)
+  =============================================================================
+  STATUS: RETIRED UNDER MILESTONE 13 (mock.readme Item 16)
+  INTEGRITY: Quarantined Design Artifact — 0% Production Runtime Footprint
+  
+  NOTICE:
+  This file is an offline, standalone visual prototype retained exclusively
+  for interface layout demonstration and design benchmarking.
+  All telemetry metrics, route evaluations, adapter options, and firewall
+  lockdown behaviors are synthetic client-side mock fixtures.
+  
+  The production Nexus Net desktop application is located in `src-ui/`
+  and bundled via Tauri (`src-tauri/tauri.conf.json` -> frontendDist: `../src-ui`).
+  Zero production code paths execute or bundle this file.
+  =============================================================================
+-->
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#101113">
-<title>Nexus Net — Full UI Prototype</title>
+<meta name="nexus-net-status" content="design-prototype-retired-m13">
+<title>[DESIGN PROTOTYPE] Nexus Net — Standalone Mockup (Retired M13)</title>
 <style>
+.prototype-disclaimer-banner{background:linear-gradient(90deg,#2b1808 0%,#1c1106 100%);border-bottom:2px solid #b45309;color:#fde68a;padding:10px 24px;font-size:11px;line-height:1.45;position:sticky;top:0;z-index:99999;box-shadow:0 4px 18px rgba(0,0,0,0.45)}.prototype-disclaimer-content{max-width:1550px;margin:0 auto;display:flex;align-items:center;gap:14px;flex-wrap:wrap}.prototype-disclaimer-badge{background:#d97706;color:#000;font-weight:850;font-size:10px;padding:3px 8px;border-radius:6px;letter-spacing:0.6px;white-space:nowrap;text-transform:uppercase}.prototype-disclaimer-text{flex:1;min-width:280px;color:#fef3c7}.prototype-disclaimer-text strong{color:#fbbf24}.prototype-disclaimer-text code{background:#451a03;padding:2px 6px;border-radius:4px;color:#fde68a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 :root{--bg:#101113;--panel:#17191c;--panel2:#1d2024;--line:#2d3035;--text:#f0f1f3;--muted:#a0a5ae;--soft:#c7cbd1;--red:#ef343c;--red2:#ff5056;--reddeep:#8f171d;--ok:#9dd5b0;--amber:#e9bd83;--radius:16px;--shadow:0 18px 50px #0005}
 *{box-sizing:border-box}html{background:var(--bg);color-scheme:dark}body{margin:0;background:radial-gradient(ellipse at 78% 0%,#351417 0,transparent 33%),var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;line-height:1.45}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #ff7479;outline-offset:3px}button:disabled{opacity:.45;cursor:not-allowed}
 .app{display:grid;grid-template-columns:226px minmax(0,1fr);min-height:100vh}.sidebar{background:#111214;border-right:1px solid #292b2f;display:flex;flex-direction:column;padding:22px 14px 16px;gap:27px}.brand{display:flex;align-items:center;gap:11px;padding:0 8px}.brand-mark{width:38px;height:38px;display:grid;place-items:center;color:#fff;font-weight:900;font-size:23px;font-style:italic;background:linear-gradient(145deg,#ff5c62,#c91320);clip-path:polygon(0 0,57% 0,100% 38%,100% 100%,43% 100%,0 61%)}.brand-name{font-size:15px;font-weight:800;letter-spacing:1.3px}.brand-tag{font-size:9px;color:#8e939c;letter-spacing:1.25px;margin-top:3px}.nav{display:grid;gap:6px}.nav-item{width:100%;display:flex;align-items:center;gap:12px;padding:12px 13px;background:transparent;border:1px solid transparent;border-radius:11px;color:#a9afb9;text-align:left;font-weight:550;transition:background .15s,border .15s,color .15s}.nav-item svg{width:19px;height:19px;flex:none}.nav-item:hover{background:#1a1c20;color:#fff}.nav-item.active{background:linear-gradient(90deg,#3a171b,#251417);border-color:#572327;color:#fff;box-shadow:inset 3px 0 var(--red)}.nav-item.active svg{color:var(--red2)}.sidebar-bottom{margin-top:auto}.system-card{border:1px solid #292c31;border-radius:12px;padding:13px;background:linear-gradient(145deg,#1b1719,#131416)}.system-small{font-size:11px;color:#999fa9}.status-line{display:flex;align-items:center;gap:7px;font-size:12px;margin-top:8px}.dot{height:7px;width:7px;border-radius:99px;display:inline-block;background:#76cf95;box-shadow:0 0 9px #76cf9540}.main{min-width:0}.topbar{height:68px;border-bottom:1px solid #27292d;display:flex;align-items:center;justify-content:space-between;padding:0 28px;gap:18px}.crumb{color:#a5aab2;font-size:12px}.crumb b{color:#f4f4f5;font-weight:650}.search{max-width:420px;flex:1;display:flex;align-items:center;gap:9px;background:#191b1e;border:1px solid #2b2e32;border-radius:10px;padding:9px 12px;color:#9298a2}.search input{background:transparent;border:0;outline:0;color:#eee;width:100%;min-width:0;font-size:12px}.key{border:1px solid #3c3f44;border-radius:5px;padding:2px 5px;font-size:10px;color:#a8adb6;white-space:nowrap}.top-actions{display:flex;align-items:center;gap:10px}.icon-btn{border:1px solid #2d3035;background:#191b1e;color:#aeb3bb;width:35px;height:35px;border-radius:10px;display:grid;place-items:center}.icon-btn:hover{color:white;border-color:#555}.content{max-width:1550px;margin:0 auto;padding:24px 28px 32px}.demo-note{display:flex;align-items:center;gap:8px;color:#b6a2a4;font-size:11px;margin:0 0 13px}.demo-note strong{color:#ff777c;font-weight:700;letter-spacing:.3px}.hero{position:relative;isolation:isolate;overflow:hidden;min-height:226px;border:1px solid #3a292c;border-radius:18px;padding:27px 29px;display:flex;align-items:center;background:linear-gradient(103deg,#1a1517 0%,#191619 56%,#211214 100%);box-shadow:var(--shadow)}.hero:before{content:"";position:absolute;z-index:-1;right:-4%;top:-75%;width:56%;height:250%;background:radial-gradient(ellipse at center,#a8232e70 0,transparent 43%),repeating-linear-gradient(135deg,transparent 0 26px,#df33340a 27px 28px);transform:rotate(-12deg)}.hero:after{content:"";position:absolute;z-index:-1;width:43%;height:155%;right:4%;top:-29%;background:linear-gradient(125deg,transparent 29%,#f43c4420 30%,transparent 31%,transparent 46%,#ff333329 47%,transparent 48%),radial-gradient(ellipse at 68% 45%,#5b171d80,transparent 65%);clip-path:polygon(36% 0,75% 0,100% 35%,83% 80%,45% 100%,17% 60%,0 24%)}.hero-copy{position:relative;max-width:610px;z-index:1}.eyebrow{color:#ff696e;font-size:10px;letter-spacing:2.8px;font-weight:800;text-transform:uppercase}.hero h1{font-size:clamp(28px,3.2vw,44px);letter-spacing:-1.7px;line-height:1.04;margin:10px 0 9px;font-weight:850}.hero h1 span{color:var(--red2)}.hero p{margin:0;color:#b7bbc2;font-size:13px}.hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:23px}.btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;border:1px solid transparent;border-radius:10px;padding:11px 15px;font-size:12px;font-weight:750;transition:transform .15s,filter .15s,background .15s}.btn:hover{filter:brightness(1.08);transform:translateY(-1px)}.btn-primary{background:linear-gradient(135deg,#fa3c43,#cf1724);color:white;box-shadow:0 8px 24px #ec29352a}.btn-secondary{background:#1d2024;border-color:#41444a;color:#eef0f2}.btn-quiet{background:transparent;border-color:#393c42;color:#c1c5cb}.btn svg{height:16px;width:16px}.hero-side{position:absolute;right:27px;bottom:25px;display:flex;align-items:flex-end;gap:8px;opacity:.8}.hero-bars{height:87px;width:146px;display:flex;align-items:flex-end;gap:4px;transform:skewY(-13deg)}.hero-bars i{display:block;flex:1;background:linear-gradient(0deg,#761c23,#f4434b);border-radius:3px 3px 0 0;opacity:.4}.hero-bars i:nth-child(1){height:18%}.hero-bars i:nth-child(2){height:34%}.hero-bars i:nth-child(3){height:25%}.hero-bars i:nth-child(4){height:54%}.hero-bars i:nth-child(5){height:41%}.hero-bars i:nth-child(6){height:68%}.hero-bars i:nth-child(7){height:57%}.hero-bars i:nth-child(8){height:95%;opacity:.67}.hero-bars i:nth-child(9){height:75%}.hero-bars i:nth-child(10){height:100%;opacity:.8}.hero-bars i:nth-child(11){height:84%}.hero-bars i:nth-child(12){height:51%}
@@ -22,6 +42,15 @@ dialog{border:1px solid #45484f;background:#17191d;color:var(--text);border-radi
 </style>
 </head>
 <body>
+<aside class="prototype-disclaimer-banner" role="alert" aria-label="Design Prototype Notice">
+  <div class="prototype-disclaimer-content">
+    <div class="prototype-disclaimer-badge">⚠️ Design Prototype Only</div>
+    <div class="prototype-disclaimer-text">
+      <strong>RETIRED FROM PRODUCTION RUNTIME (Milestone 13 / Item 16):</strong>
+      All telemetry metrics (RTT, jitter, loss, throughput), route rankings, adapter controls, and Gaming Lockdown states are synthetic mock data. This prototype performs zero live network probing and executes zero system or firewall changes. Production application executes via Tauri from <code>src-ui/</code>.
+    </div>
+  </div>
+</aside>
 <div class="app">
   <aside class="sidebar">
     <div class="brand"><div class="brand-mark">N</div><div><div class="brand-name">NEXUS NET</div><div class="brand-tag">GAMING NETWORK OPTIMIZER</div></div></div>
@@ -128,6 +157,12 @@ dialog{border:1px solid #45484f;background:#17191d;color:var(--text);border-radi
   <div class="modal-body"><p style="font-size:12px;color:#c6cad0;margin-top:0">End the session and switch Gaming Lockdown off in this UI prototype?</p><div class="modal-actions"><button class="btn btn-quiet close-modal" data-close="endModal">Keep playing</button><button class="btn btn-primary" id="confirmEndBtn">END SESSION</button></div></div>
 </dialog>
 <script>
+// =========================================================================
+// Milestone 13 Mock Retirement Notice (mock.readme Item 16)
+// The data structures below (`state`, `networkData`, `defaultGames`,
+// `profileDetails`, `adapterOptions`, `communityProfiles`, `routeThroughput`)
+// are synthetic mock fixtures strictly quarantined to this offline mockup.
+// =========================================================================
 (()=>{
   const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
   const state={game:"",session:false,lockdown:false,auto:true,network:"Wi-Fi",optimizerGoal:"latency",routeDecision:null,allowedApps:["Selected game","Game launcher","Voice chat"],activityCount:2,profile:"Competitive",timeout:15,customGames:[],communityInstalled:["VALORANT Low-Latency"],appRoutes:{"Game launcher":"Wi-Fi","Voice chat":"Auto","Browser":"Wi-Fi","Download client":"USB tethering"},adapterSettings:{transmit:"Highest",powerSaving:"Maximum Performance",band:"5 GHz",roaming:"Medium",channelWidth:"Auto",wirelessMode:"Auto"},pendingAdapterSettings:{},settings:{autoDetect:true,localAI:true,startup:false,adaptiveProbes:true,anonymize:true,notifications:true},lastDiag:null,logs:[{message:"Network check completed — Wi-Fi is the current best route.",time:"Just now",kind:"red"},{message:"Gaming profile is ready. Waiting for a game selection.",time:"Earlier",kind:""}]};

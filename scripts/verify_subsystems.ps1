@@ -8,6 +8,11 @@
 # 4. Windows Filtering Platform (WFP) Dynamic Session Simulation
 # 5. Fail-Safe Heartbeat Watchdog & Emergency Teardown
 #
+# Governance Metadata:
+#   Milestone: Milestone 14 (Priority 4 Mock Retirement & Governance)
+#   Audit Item: Item 29 (Windows Platform Verification Runner)
+#   Production Footprint: 0% runtime leakage (quarantined to scripts/)
+#
 # Exit Codes:
 #   0 - All subsystems verified successfully
 #   1 - Dependency missing, parameter error, or subsystem verification failed
@@ -131,6 +136,7 @@ if ($VerboseOutput) {
     Write-Host "  Synthesized unprivileged 48-byte DNS query buffer with query ID 0x1337." -ForegroundColor Gray
 }
 
+# Item 29: Deterministic N=30 circular buffer simulation for Windows telemetry invariant verification (Milestone 14 governed).
 # N=30 circular buffer simulation
 $Samples = @(12.0, 12.5, 13.0, 12.8, 12.2, 13.1, 12.4, 12.9, 13.5, 12.1, `
              12.6, 13.2, 12.7, 12.3, 13.4, 12.5, 12.9, 13.0, 12.4, 12.8, `
@@ -205,6 +211,7 @@ Write-Step "[STEP 4/5] Windows Filtering Platform (WFP) dynamic session simulati
 # 4. Process whitelists: valorant.exe, cs2.exe
 # 5. Cleanup: Session closure immediately flushes all filters from BFE service
 
+# Item 29: WFP Dynamic Session contract validation simulating kernel filter lifecycle without requiring elevated Administrator Fwpm* DLLs (Milestone 14 governed).
 $WfpSession = [PSCustomObject]@{
     SessionGuid   = [System.Guid]::NewGuid().ToString()
     Flags         = "FWPM_SESSION_FLAG_DYNAMIC"
@@ -228,6 +235,7 @@ Write-Success "Windows Filtering Platform dynamic lifecycle verified."
 # ------------------------------------------------------------------------------
 Write-Step "[STEP 5/5] Fail-safe heartbeat watchdog lifecycle and emergency teardown..."
 
+# Item 29: Watchdog dead-man switch 3-pulse timeout simulation (Milestone 14 governed).
 $Watchdog = [PSCustomObject]@{
     IsArmed          = $true
     LeaseDeadlineSec = 900

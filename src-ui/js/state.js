@@ -14,39 +14,32 @@ export const state = {
   routeDecision: null,
   timeout: 15,
   profile: 'Competitive',
-  activityCount: 2,
+  activityCount: 0,
 
   // Network & Telemetry Buffers
   adapters: [],
-  networkData: {
-    'Wi-Fi': { latency: 9.2, jitter: 1.1, loss: 0 },
-    'Ethernet': { latency: 21.0, jitter: 2.4, loss: 0 },
-    'USB tethering': { latency: 28.0, jitter: 4.8, loss: 0 }
-  },
-  throughputMap: {
-    'Wi-Fi': 512,
-    'Ethernet': 1000,
-    'USB tethering': 312
-  },
+  networkData: {},
+  throughputMap: {},
 
   // Firewall & Allowlist
-  allowedApps: ['Selected game', 'Game launcher', 'Voice chat'],
-  appRoutes: {
-    'Game launcher': 'Wi-Fi',
-    'Voice chat': 'Auto',
-    'Browser': 'Wi-Fi',
-    'Download client': 'USB tethering'
+  allowedApps: [],
+  appRoutes: [],
+  discoveredSockets: [],
+
+  // Milestone 15: Privilege Status & Operating Mode
+  privilegeStatus: {
+    is_elevated: false,
+    mode: 'Recommendation & Telemetry Mode',
+    platform: 'linux',
+    polkit_available: true,
+    uac_available: false,
+    message: 'Operating in unprivileged telemetry and recommendation mode.',
+    badge_label: 'Recommendation & Telemetry Mode',
+    badge_css_class: 'badge-unprivileged-telemetry'
   },
 
   // Hardware Tuning
-  adapterSettings: {
-    transmit: 'Highest',
-    powerSaving: 'Maximum Performance',
-    band: '5 GHz',
-    roaming: 'Medium',
-    channelWidth: 'Auto',
-    wirelessMode: 'Auto'
-  },
+  adapterSettings: {},
   pendingAdapterSettings: {},
 
   // User Settings
@@ -61,12 +54,9 @@ export const state = {
 
   // Dynamic Lists & Audit Logs
   customGames: [],
-  communityInstalled: ['VALORANT Low-Latency'],
+  communityInstalled: [],
   lastDiag: null,
-  logs: [
-    { message: 'Network check completed — Wi-Fi is the current best route.', time: 'Just now', kind: 'red' },
-    { message: 'Gaming profile is ready. Waiting for a game selection.', time: 'Earlier', kind: '' }
-  ]
+  logs: []
 };
 
 const listeners = new Set();
@@ -86,6 +76,21 @@ export function notify(property) {
   });
 }
 
+export function updateNetworkData(adapter, metrics) {
+  if (!adapter || !metrics) return;
+  state.networkData[adapter] = {
+    latency: metrics.latency ?? metrics.latency_ms ?? 0,
+    jitter: metrics.jitter ?? metrics.jitter_ms ?? 0,
+    loss: metrics.loss ?? metrics.packet_loss_pct ?? 0
+  };
+  if (metrics.throughput != null || metrics.throughput_mbps != null) {
+    state.throughputMap[adapter] = metrics.throughput ?? metrics.throughput_mbps;
+  }
+  notify('networkData');
+}
+
+state.updateNetworkData = updateNetworkData;
+
 export function addLog(message, kind = '') {
   const now = new Date();
   const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -104,3 +109,44 @@ export function esc(value) {
     "'": '&#39;'
   }[c]));
 }
+
+export function formatMetric(val, decimals = 1) {
+  if (val === null || val === undefined || val === '--') return '--';
+  const num = Number(val);
+  if (isNaN(num)) return String(val);
+  return num.toFixed(decimals);
+}
+
+export function setPrivilegeStatus(status) {
+  if (!status) return;
+  state.privilegeStatus = status;
+  notify('privilegeStatus');
+}
+
+export function setAppRoute(appName, targetAdapter, block = false) {
+  if (!appName) return;
+  const isBlock = block || targetAdapter === 'No Internet';
+  if (Array.isArray(state.appRoutes)) {
+    const idx = state.appRoutes.findIndex(r => r.app_name === appName);
+    const rule = {
+      app_name: appName,
+      target_adapter: isBlock ? 'No Internet' : targetAdapter,
+      block: isBlock,
+      updated_at: Date.now()
+    };
+    if (idx >= 0) {
+      state.appRoutes[idx] = rule;
+    } else {
+      state.appRoutes.push(rule);
+    }
+  } else {
+    if (!state.appRoutes) state.appRoutes = {};
+    state.appRoutes[appName] = isBlock ? 'No Internet' : targetAdapter;
+  }
+  notify('appRoutes');
+}
+
+state.setPrivilegeStatus = setPrivilegeStatus;
+state.setAppRoute = setAppRoute;
+
+

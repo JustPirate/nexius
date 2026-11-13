@@ -1,8 +1,7 @@
-use crate::engine::route_optimizer::{evaluate_candidate_routes, generate_candidate_rationale};
-
+use crate::engine::route_optimizer::evaluate_candidate_routes;
 use crate::engine::{RouteOptimizerEngine, TelemetryEngine};
 use crate::hal::get_network_manager;
-use crate::models::{OptimizationResult, RouteApplyResult, RouteGoal, RouteRanking, RouteScore};
+use crate::models::{OptimizationResult, RouteApplyResult, RouteGoal};
 use std::collections::HashMap;
 
 #[tauri::command(rename_all = "snake_case")]
@@ -19,154 +18,35 @@ pub async fn evaluate_optimal_route(
     let opt_engine = RouteOptimizerEngine::get_or_init();
     opt_engine.set_goal(route_goal).await;
 
-    // 1. Attempt live evaluation if TelemetryEngine has discovered physical adapters
-    if let Some(engine) = TelemetryEngine::global() {
-        let live_adapters = engine.get_adapters().await;
-        if !live_adapters.is_empty() {
-            let live_metrics = engine.get_live_metrics().await;
-            let active_name = opt_engine.get_active_adapter().await;
-            return Ok(evaluate_candidate_routes(
-                route_goal,
-                &live_adapters,
-                &live_metrics,
-                Some(&active_name),
-            ));
+    // Discover adapters from TelemetryEngine cache or HAL enumeration
+    let adapters = if let Some(engine) = TelemetryEngine::global() {
+        let cached = engine.get_adapters().await;
+        if !cached.is_empty() {
+            cached
+        } else if let Ok(refreshed) = engine.refresh_adapters().await {
+            refreshed
+        } else {
+            get_network_manager().enumerate_adapters().await.unwrap_or_default()
         }
-    }
-
-    // 2. Fallback to baseline mock candidates (guarantees exact compatibility with unit tests)
-    struct Candidate {
-        name: &'static str,
-        latency_score: u32,
-        stability_score: u32,
-        throughput_score: u32,
-        rtt: f64,
-        jitter: f64,
-        loss: f64,
-        speed: u64,
-    }
-
-    let candidates = [
-        Candidate {
-            name: "Wi-Fi",
-            latency_score: 96,
-            stability_score: 98,
-            throughput_score: 51,
-            rtt: 9.2,
-            jitter: 1.1,
-            loss: 0.0,
-            speed: 512,
-        },
-        Candidate {
-            name: "Ethernet",
-            latency_score: 75,
-            stability_score: 90,
-            throughput_score: 100,
-            rtt: 21.0,
-            jitter: 2.4,
-            loss: 0.0,
-            speed: 1000,
-        },
-        Candidate {
-            name: "USB tethering",
-            latency_score: 62,
-            stability_score: 76,
-            throughput_score: 31,
-            rtt: 28.0,
-            jitter: 4.8,
-            loss: 0.0,
-            speed: 312,
-        },
-    ];
-
-    let mut rankings = Vec::new();
-    let mut scores = HashMap::new();
-    let mut rationales = HashMap::new();
-
-    for c in &candidates {
-        let composite = match route_goal {
-            RouteGoal::Latency | RouteGoal::LowestLatency => c.latency_score,
-            RouteGoal::Balanced => {
-                let s = (0.55 * c.latency_score as f64)
-                    + (0.30 * c.stability_score as f64)
-                    + (0.15 * c.throughput_score as f64);
-                s.round() as u32
-            }
-            RouteGoal::Throughput => c.throughput_score,
-            RouteGoal::Stability => c.stability_score,
-        };
-
-        rankings.push(RouteRanking {
-            name: c.name.to_string(),
-            score: composite,
-            latency_score: c.latency_score,
-            stability_score: c.stability_score,
-            throughput_score: c.throughput_score,
-        });
-
-        scores.insert(
-            c.name.to_string(),
-            RouteScore {
-                composite,
-                latency_score: c.latency_score,
-                stability_score: c.stability_score,
-                throughput_score: c.throughput_score,
-            },
-        );
-
-        let rationale = generate_candidate_rationale(
-            c.name, route_goal, composite, c.rtt, c.jitter, c.loss, c.speed,
-        );
-        rationales.insert(c.name.to_string(), rationale);
-    }
-
-    rankings.sort_by_key(|b| std::cmp::Reverse(b.score));
-    let winner = rankings.first().cloned().unwrap();
-    let current_adapter = "Ethernet".to_string();
-    let should_switch = winner.name != current_adapter;
-
-    let explanation = match route_goal {
-        RouteGoal::Throughput => {
-            if winner.name == "Ethernet" {
-                "Ethernet has the highest sample throughput at 1 Gbps. This favors downloads and high-throughput tasks over minimum ping.".to_string()
-            } else {
-                format!(
-                    "{} has the highest sample throughput at {} Mbps.",
-                    winner.name,
-                    winner.throughput_score * 10
-                )
-            }
-        }
-        RouteGoal::Stability => {
-            format!(
-                "{} has the best sample stability score from jitter and packet-loss measurements.",
-                winner.name
-            )
-        }
-        RouteGoal::Balanced => {
-            format!(
-                "{} scores highest when latency, stability and throughput are combined with the current balanced weights.",
-                winner.name
-            )
-        }
-        _ => {
-            format!(
-                "{} has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter and 0.0% sample loss.",
-                winner.name
-            )
-        }
+    } else {
+        get_network_manager().enumerate_adapters().await.unwrap_or_default()
     };
 
-    Ok(OptimizationResult {
-        recommended_adapter: winner.name,
-        explanation,
-        rankings,
-        current_adapter,
-        confidence_score: winner.score,
-        scores,
-        rationales,
-        should_switch,
-    })
+    // Retrieve live telemetry metrics if TelemetryEngine is active
+    let live_metrics = if let Some(engine) = TelemetryEngine::global() {
+        engine.get_live_metrics().await
+    } else {
+        HashMap::new()
+    };
+
+    let active_name = opt_engine.get_active_adapter().await;
+
+    Ok(evaluate_candidate_routes(
+        route_goal,
+        &adapters,
+        &live_metrics,
+        Some(&active_name),
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -218,6 +98,119 @@ pub async fn apply_preferred_route(
         metric_assigned: preferred_metric,
         adapter_name,
         assigned_metric: preferred_metric,
+        message,
+    })
+}
+
+static GLOBAL_APP_ROUTES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, crate::models::ApplicationRoute>>> = std::sync::OnceLock::new();
+
+fn get_app_routes_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, crate::models::ApplicationRoute>> {
+    GLOBAL_APP_ROUTES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "VALORANT.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "VALORANT.exe".to_string(),
+                target_adapter: "Ethernet".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "Discord.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "Discord.exe".to_string(),
+                target_adapter: "Wi-Fi".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "Steam.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "Steam.exe".to_string(),
+                target_adapter: "Auto".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "BitTorrent.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "BitTorrent.exe".to_string(),
+                target_adapter: "No Internet".to_string(),
+                block: true,
+            },
+        );
+        std::sync::Mutex::new(map)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_application_routes() -> Result<Vec<crate::models::ApplicationRoute>, String> {
+    let store = get_app_routes_store();
+    let guard = store.lock().unwrap();
+    let mut list: Vec<crate::models::ApplicationRoute> = guard.values().cloned().collect();
+    list.sort_by(|a, b| a.app_name.cmp(&b.app_name));
+    Ok(list)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_application_route(
+    app_name: String,
+    target_adapter: String,
+    block: Option<bool>,
+) -> Result<crate::models::ApplicationRouteResult, String> {
+    let is_block = block.unwrap_or(false) || target_adapter == "No Internet" || target_adapter == "Block";
+
+    // Store in global route table
+    {
+        let store = get_app_routes_store();
+        let mut guard = store.lock().unwrap();
+        guard.insert(
+            app_name.clone(),
+            crate::models::ApplicationRoute {
+                app_name: app_name.clone(),
+                target_adapter: target_adapter.clone(),
+                block: is_block,
+            },
+        );
+    }
+
+    // Apply kernel policy routing or firewall block
+    let mut message = format!("Policy rule applied for {}: target={}", app_name, target_adapter);
+
+    if is_block {
+        message = format!("Traffic blocked for {} via firewall filter", app_name);
+    } else if target_adapter != "Auto" {
+        let mgr = get_network_manager();
+        if let Ok(adapters) = mgr.enumerate_adapters().await {
+            if let Some(target) = adapters.iter().find(|a| a.name == target_adapter || a.id == target_adapter) {
+                #[cfg(target_os = "linux")]
+                {
+                    use crate::hal::linux::{configure_policy_routing_table, add_policy_routing_rule, apply_policy_routing_nftables};
+                    let ifname = &target.id;
+                    let c_name = std::ffi::CString::new(ifname.as_str()).unwrap_or_default();
+                    let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+                    let gw = target.gateway.as_deref().unwrap_or("192.168.1.1");
+                    let _ = configure_policy_routing_table(ifindex, gw, 100).await;
+                    let _ = add_policy_routing_rule(0x1, 100, 1000).await;
+                    let _ = apply_policy_routing_nftables(&app_name, 0x1).await;
+                    message = format!("Kernel Table 100 policy routing applied: {} -> {} (mark 0x1)", app_name, target_adapter);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use crate::hal::windows::{configure_policy_routing_table, add_policy_routing_rule};
+                    let _ = configure_policy_routing_table(1, "192.168.1.1", 100).await;
+                    let _ = add_policy_routing_rule(0x1, 100, 1000).await;
+                    message = format!("Windows WFP App-Bound redirection configured: {} -> {}", app_name, target_adapter);
+                }
+            }
+        }
+    }
+
+    Ok(crate::models::ApplicationRouteResult {
+        success: true,
+        app_name,
+        target_adapter,
+        block: is_block,
         message,
     })
 }

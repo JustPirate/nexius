@@ -200,6 +200,26 @@ fn test_adversarial_route_goal_fuzzing() {
 
 #[tokio::test]
 async fn test_adversarial_evaluate_optimal_route_combinations() {
+    nexus_net_lib::hal::set_network_manager_override(Some(std::sync::Arc::new(
+        nexus_net_lib::hal::MockNetworkManager::new(),
+    )));
+    let engine = nexus_net_lib::engine::TelemetryEngine::get_or_init();
+    let _ = engine.refresh_adapters().await;
+    engine
+        .record_probe_sample("Wi-Fi", Some(9.2), 67_108_864, 19_398_656, 512)
+        .await;
+    engine
+        .record_probe_sample("Ethernet", Some(21.0), 131_072_000, 131_072_000, 1000)
+        .await;
+
+    struct CleanupGuard;
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            nexus_net_lib::hal::set_network_manager_override(None);
+        }
+    }
+    let _guard = CleanupGuard;
+
     // 1. None for all parameters
     let r1 = commands::routes::evaluate_optimal_route(None, None, None)
         .await

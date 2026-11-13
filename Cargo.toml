@@ -23,6 +23,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.38", features = ["full", "test-util"] }
 async-trait = "0.1"
+nexus_net_lib = { path = "src-tauri", package = "nexus-net" }
 
 [[test]]
 name = "e2e_harness"
@@ -43,3 +44,11 @@ path = "tests/tier3_combination_tests.rs"
 [[test]]
 name = "tier4_workload_tests"
 path = "tests/tier4_workload_tests.rs"
+
+[[test]]
+name = "e2e_milestone15"
+path = "tests/e2e_milestone15.rs"
+
+[[test]]
+name = "m15_adversarial_hardening_tests"
+path = "tests/m15_adversarial_hardening_tests.rs"

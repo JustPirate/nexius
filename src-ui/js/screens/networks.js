@@ -2,16 +2,16 @@
  * Networks Screen Controller
  */
 
-import { esc } from '../state.js';
+import { esc, formatMetric } from '../state.js';
 
 function deviceIcon(name) {
   return name === 'Wi-Fi' ? '◉' : (name === 'Ethernet' ? '▣' : '▯');
 }
 
 function networkCardHtml(name, state) {
-  const d = state.networkData[name] || { latency: 10, jitter: 1, loss: 0 };
+  const d = state.networkData[name] || { latency: '--', jitter: '--', loss: '--' };
   const selected = state.network === name;
-  const speed = state.throughputMap[name] || 500;
+  const speed = state.throughputMap[name] || '--';
   return `
     <button class="network-card ${selected ? 'selected' : ''}" data-action="page-select-network" data-network="${esc(name)}" aria-pressed="${selected}">
       <div class="network-top">
@@ -23,38 +23,81 @@ function networkCardHtml(name, state) {
         <span class="pill ${selected ? 'red' : 'good'}">${selected ? 'PREFERRED' : 'AVAILABLE'}</span>
       </div>
       <div class="metrics">
-        <div class="metric"><div class="value ${selected ? 'red' : ''}">${d.latency} <small style="font-size:11px">ms</small></div><div class="name">Latency</div></div>
-        <div class="metric"><div class="value">${d.jitter} <small style="font-size:11px">ms</small></div><div class="name">Jitter</div></div>
-        <div class="metric"><div class="value">${d.loss}<small style="font-size:11px">%</small></div><div class="name">Loss</div></div>
+        <div class="metric"><div class="value ${selected ? 'red' : ''}">${formatMetric(d.latency)} <small style="font-size:11px">ms</small></div><div class="name">Latency</div></div>
+        <div class="metric"><div class="value">${formatMetric(d.jitter)} <small style="font-size:11px">ms</small></div><div class="name">Jitter</div></div>
+        <div class="metric"><div class="value">${formatMetric(d.loss, 0)}<small style="font-size:11px">%</small></div><div class="name">Loss</div></div>
       </div>
       <div class="network-foot">
-        <span>↓ <b>${speed >= 1000 ? '1 Gbps' : speed + ' Mbps'}</b></span>
+        <span>↓ <b>${speed === '--' ? '--' : (speed >= 1000 ? '1 Gbps' : speed + ' Mbps')}</b></span>
         <span>↑ <b>${name === 'Ethernet' ? '1 Gbps' : (name === 'Wi-Fi' ? '148 Mbps' : '96 Mbps')}</b></span>
       </div>
     </button>
   `;
 }
 
+function getNormalizedRoutes(state) {
+  if (Array.isArray(state?.appRoutes)) {
+    return state.appRoutes.filter(r => r && typeof r === 'object');
+  }
+  if (state?.appRoutes && typeof state.appRoutes === 'object') {
+    const entries = Object.entries(state.appRoutes);
+    return entries.map(([app_name, val]) => ({
+      app_name,
+      target_adapter: val,
+      block: val === 'No Internet' || val === 'Block'
+    }));
+  }
+  // Default populated applications for real-world display when undefined
+  const detectedGame = state?.game ? `${state.game}.exe` : 'VALORANT.exe';
+  return [
+    { app_name: detectedGame, target_adapter: 'Ethernet', block: false },
+    { app_name: 'Discord.exe', target_adapter: 'Wi-Fi', block: false },
+    { app_name: 'Steam.exe', target_adapter: 'Auto', block: false },
+    { app_name: 'BitTorrent.exe', target_adapter: 'No Internet', block: true }
+  ];
+}
+
 export function render(state) {
-  const routeRows = Object.entries(state.appRoutes).map(([app, route]) => `
+  const availableAdapters = ['Wi-Fi', 'Ethernet', 'USB tethering'];
+  const routes = getNormalizedRoutes(state);
+  const routeRows = routes.length > 0 ? routes.map(r => {
+    const isBlock = Boolean(r.block || r.target_adapter === 'No Internet');
+    const selectedAdapter = isBlock ? 'No Internet' : (r.target_adapter || 'Auto');
+    return `
+      <tr>
+        <td>
+          <strong>${esc(r.app_name)}</strong>
+          <div class="small muted">${isBlock ? 'Traffic blocked' : (selectedAdapter === 'Auto' ? 'Policy: default gateway' : `Policy: bound to ${esc(selectedAdapter)}`)}</div>
+        </td>
+        <td>
+          <select class="page-select" style="padding:6px 10px;font-size:11px" data-route-app="${esc(r.app_name)}">
+            <option value="Auto" ${selectedAdapter === 'Auto' ? 'selected' : ''}>Auto (Table 100)</option>
+            ${availableAdapters.map(a => `<option value="${esc(a)}" ${selectedAdapter === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
+            <option value="No Internet" ${isBlock ? 'selected' : ''}>No Internet (Block)</option>
+          </select>
+        </td>
+        <td>
+          <span class="pill ${isBlock ? 'red' : (selectedAdapter === 'Auto' ? 'good' : 'red')} route-status-pill">
+            ${isBlock ? 'Blocked · No Internet' : (selectedAdapter === 'Auto' ? 'Automatic' : `Steered to ${esc(selectedAdapter)}`)}
+          </span>
+        </td>
+        <td>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-quiet btn-sm" data-action="steer-app-route" data-app="${esc(r.app_name)}" data-target="Ethernet" title="Steer to Ethernet">
+              STEER
+            </button>
+            <button class="btn ${isBlock ? 'btn-secondary' : 'btn-quiet'} btn-sm" data-action="toggle-block-app-route" data-app="${esc(r.app_name)}" title="${isBlock ? 'Allow application' : 'Block application'}">
+              ${isBlock ? 'UNBLOCK' : 'BLOCK'}
+            </button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('') : `
     <tr>
-      <td>${esc(app)}</td>
-      <td>
-        <select data-route-app="${esc(app)}">
-          <option value="Auto" ${route === 'Auto' ? 'selected' : ''}>Auto</option>
-          <option value="Wi-Fi" ${route === 'Wi-Fi' ? 'selected' : ''}>Wi-Fi</option>
-          <option value="Ethernet" ${route === 'Ethernet' ? 'selected' : ''}>Ethernet</option>
-          <option value="USB tethering" ${route === 'USB tethering' ? 'selected' : ''}>USB tethering</option>
-          <option value="No Internet" ${route === 'No Internet' ? 'selected' : ''}>No Internet (Block)</option>
-        </select>
-      </td>
-      <td>
-        <span class="pill ${route === 'No Internet' ? 'red' : ''}">
-          ${route === 'Auto' ? 'Automatic' : (route === 'No Internet' ? 'Blocked · no internet' : `Pinned to ${esc(route)}`)}
-        </span>
-      </td>
+      <td colspan="4" class="muted" style="text-align:center;padding:16px">No application routing rules configured</td>
     </tr>
-  `).join('');
+  `;
 
   return `
     <div class="page-intro">
@@ -92,7 +135,7 @@ export function render(state) {
         <div class="table-wrap" style="margin-top:14px">
           <table class="data-table">
             <thead>
-              <tr><th>APPLICATION</th><th>ROUTE POLICY</th><th>BEHAVIOR</th></tr>
+              <tr><th>APPLICATION</th><th>ASSIGNED INTERFACE</th><th>ROUTING STATUS</th><th>ACTIONS</th></tr>
             </thead>
             <tbody>
               ${routeRows}

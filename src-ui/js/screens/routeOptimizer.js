@@ -2,10 +2,12 @@
  * Route Optimizer Screen Controller & Mathematical Scoring Engine
  */
 
-import { esc } from '../state.js';
+import { esc, formatMetric } from '../state.js';
 
-export function calculateRouteRankings(networkData, throughputMap, goal = 'latency') {
-  return Object.entries(networkData).map(([name, d]) => {
+export function calculateRouteRankings(networkData, throughputMap = {}, goal = 'latency') {
+  if (!networkData || typeof networkData !== 'object') return [];
+  const entries = Object.entries(networkData).filter(([_, d]) => d && typeof d.latency === 'number' && !isNaN(d.latency));
+  return entries.map(([name, d]) => {
     // Latency formula: S_lat = max(0, min(100, 100 - 2*RTT - 3*Jitter - 30*Loss))
     const latencyScore = Math.max(0, Math.min(100, 100 - d.latency * 2 - d.jitter * 3 - d.loss * 30));
     // Stability formula: S_stab = max(0, min(100, 100 - 10*Jitter - 40*Loss))
@@ -36,9 +38,21 @@ export function calculateRouteRankings(networkData, throughputMap, goal = 'laten
 }
 
 export function render(state) {
+  const priv = state.privilegeStatus || {
+    is_elevated: false,
+    mode: 'Recommendation & Telemetry Mode',
+    badge_label: 'Recommendation & Telemetry Mode',
+    badge_css_class: 'badge-unprivileged-telemetry'
+  };
+  const isElevated = Boolean(priv.is_elevated);
+  const badgeClass = priv.badge_css_class || (isElevated ? 'badge-elevated-kernel' : 'badge-unprivileged-telemetry');
+  const badgeLabel = priv.badge_label || (isElevated ? 'Active Kernel Routing Mode' : 'Recommendation & Telemetry Mode');
+
   const ranking = calculateRouteRankings(state.networkData, state.throughputMap, state.optimizerGoal);
-  const recommended = state.routeDecision?.network || ranking[0].name;
-  const winner = ranking.find(x => x.name === recommended) || ranking[0];
+  const recommended = state.routeDecision?.network || (ranking[0]?.name ?? 'None');
+  const winner = ranking.length > 0
+    ? (ranking.find(x => x.name === recommended) || ranking[0])
+    : { name: 'Awaiting Telemetry', latency: '--', jitter: '--', loss: '--', throughput: 0, score: 0 };
 
   const goalLabel = {
     latency: 'Lowest latency',
@@ -51,13 +65,15 @@ export function render(state) {
     'most-stable': 'Most stable connection'
   }[state.optimizerGoal] || 'Lowest latency';
 
-  const reason = (state.optimizerGoal === 'throughput' || state.optimizerGoal === 'maximum-throughput')
-    ? `${winner.name} has the highest sample throughput at ${winner.throughput >= 1000 ? '1 Gbps' : winner.throughput + ' Mbps'}. This favors downloads and high-throughput tasks over minimum ping.`
-    : ((state.optimizerGoal === 'stability' || state.optimizerGoal === 'most-stable')
-      ? `${winner.name} has the best sample stability score from jitter and packet-loss measurements.`
-      : ((state.optimizerGoal === 'balanced' || state.optimizerGoal === 'balanced-gaming')
-        ? `${winner.name} scores highest when latency, stability and throughput are combined with the current balanced weights.`
-        : `${winner.name} has the strongest latency-first score: ${winner.latency} ms RTT, ${winner.jitter} ms jitter and ${winner.loss}% sample loss.`));
+  const reason = ranking.length === 0
+    ? 'Awaiting live telemetry probes to evaluate candidate routes.'
+    : ((state.optimizerGoal === 'throughput' || state.optimizerGoal === 'maximum-throughput')
+      ? `${winner.name} has the highest sample throughput at ${winner.throughput >= 1000 ? '1 Gbps' : winner.throughput + ' Mbps'}. This favors downloads and high-throughput tasks over minimum ping.`
+      : ((state.optimizerGoal === 'stability' || state.optimizerGoal === 'most-stable')
+        ? `${winner.name} has the best sample stability score from jitter and packet-loss measurements.`
+        : ((state.optimizerGoal === 'balanced' || state.optimizerGoal === 'balanced-gaming')
+          ? `${winner.name} scores highest when latency, stability and throughput are combined with the current balanced weights.`
+          : `${winner.name} has the strongest latency-first score: ${winner.latency} ms RTT, ${winner.jitter} ms jitter and ${winner.loss}% sample loss.`)));
 
   return `
     <div class="page-intro">
@@ -87,6 +103,18 @@ export function render(state) {
       <span class="pill ${state.auto ? 'good' : ''}">
         ${state.auto ? 'Automatic decisions enabled' : 'Manual route selection'}
       </span>
+      <div class="privilege-mode-indicator" style="display:flex;align-items:center;gap:8px;margin-left:auto">
+        <span class="pill ${esc(badgeClass)}" id="privilegeModeBadge" title="${esc(priv.message || '')}">
+          ${esc(badgeLabel)}
+        </span>
+        ${!isElevated ? `
+          <button class="btn btn-secondary btn-sm" data-action="request-privilege-elevation" id="btnRequestElevation" title="Elevate via Polkit/UAC to activate kernel policy routing">
+            ⚡ ELEVATE
+          </button>
+        ` : `
+          <span class="pill good" style="font-size:10px">✓ KERNEL ACTIVE</span>
+        `}
+      </div>
     </div>
 
     <div class="page-grid wide-left">
@@ -135,6 +163,8 @@ export function render(state) {
         <div class="metric-line"><span>Current preferred route</span><strong>${esc(state.network)}</strong></div>
         <div class="metric-line"><span>Automatic selection</span><strong>${state.auto ? 'Enabled' : 'Disabled'}</strong></div>
         <div class="metric-line"><span>Anti-flapping hysteresis</span><strong>15% threshold · 5s hold</strong></div>
+        <div class="metric-line"><span>Privilege Mode</span><strong class="${isElevated ? 'good' : 'warning'}">${esc(badgeLabel)}</strong></div>
+        <div class="metric-line"><span>Kernel Table 100</span><strong>${isElevated ? 'Active & Enforcing' : 'Simulation & Recommendations'}</strong></div>
         <hr class="page-divider">
         <div class="callout">
           Candidate paths are evaluated continuously using non-intrusive 48-byte UDP probes with rolling 30-sample sliding windows.
@@ -166,7 +196,7 @@ export function render(state) {
             </tr>
           </thead>
           <tbody>
-            ${ranking.map((r, i) => `
+            ${ranking.length > 0 ? ranking.map((r, i) => `
               <tr>
                 <td>
                   <strong>${esc(r.name)}</strong>
@@ -188,7 +218,13 @@ export function render(state) {
                   </button>
                 </td>
               </tr>
-            `).join('')}
+            `).join('') : `
+              <tr>
+                <td colspan="7" style="text-align:center;padding:24px;color:rgba(255,255,255,0.5)">
+                  No network telemetry samples available yet. Probing candidate routes...
+                </td>
+              </tr>
+            `}
           </tbody>
         </table>
       </div>

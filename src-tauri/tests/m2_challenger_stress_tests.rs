@@ -184,7 +184,13 @@ async fn test_live_host_adapter_discovery_and_filtering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_500_concurrent_ipc_invocations() {
-    let _engine = TelemetryEngine::get_or_init();
+    let engine = TelemetryEngine::get_or_init();
+    engine
+        .record_probe_sample("Ethernet", Some(15.0), 100_000, 50_000, 1000)
+        .await;
+    engine
+        .record_probe_sample("Wi-Fi", Some(25.0), 50_000, 25_000, 512)
+        .await;
 
     let mut join_set = JoinSet::new();
 
@@ -259,6 +265,9 @@ async fn test_500_concurrent_ipc_invocations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_telemetry_engine_heavy_contention() {
     let engine = TelemetryEngine::get_or_init();
+    engine
+        .record_probe_sample("Wi-Fi", Some(10.0), 10_000, 5_000, 512)
+        .await;
     let mut set = JoinSet::new();
 
     // 100 tasks recording probe samples concurrently

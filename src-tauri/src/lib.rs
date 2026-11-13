@@ -35,10 +35,16 @@ pub fn run() {
             engine::watchdog::register_signal_handlers();
             app.manage(watchdog);
 
+            // Initialize Background GameDetectorEngine
+            let handle_gd = app.handle().clone();
+            engine::GameDetectorEngine::start_background_monitor(handle_gd);
+
             // 1. Build Tray Menu Items
             let show_i = MenuItem::with_id(app, "show", "Show Nexus Net", true, None::<&str>)?;
+            let toggle_lockdown_i = MenuItem::with_id(app, "toggle_lockdown", "Toggle Gaming Lockdown", true, None::<&str>)?;
+            let toggle_autoroute_i = MenuItem::with_id(app, "toggle_autoroute", "Toggle Auto-Route", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Nexus Net", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            let menu = Menu::with_items(app, &[&show_i, &toggle_lockdown_i, &toggle_autoroute_i, &quit_i])?;
 
             // 2. Resolve Window / Tray Icon with Infallible Fallback
             static FALLBACK_RGBA: [u8; 32 * 32 * 4] = [239; 32 * 32 * 4];
@@ -60,6 +66,14 @@ pub fn run() {
                             let _ = window.unminimize();
                             let _ = window.set_focus();
                         }
+                    }
+                    "toggle_lockdown" => {
+                        use tauri::Emitter;
+                        let _ = app.emit("tray://toggle-lockdown", ());
+                    }
+                    "toggle_autoroute" => {
+                        use tauri::Emitter;
+                        let _ = app.emit("tray://toggle-autoroute", ());
                     }
                     "quit" => {
                         tauri::async_runtime::block_on(async {
@@ -97,12 +111,24 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::adapters::get_network_adapters,
+            commands::adapters::set_adapter_hardware_config,
+            commands::diagnostics::run_network_diagnostics,
             commands::telemetry::get_live_metrics,
             commands::routes::evaluate_optimal_route,
             commands::routes::apply_preferred_route,
+            commands::routes::get_application_routes,
+            commands::routes::set_application_route,
             commands::firewall::set_gaming_lockdown,
             commands::firewall::emergency_unlock,
             commands::firewall::pulse_heartbeat,
+            commands::games::get_installed_games,
+            commands::games::get_running_games,
+            commands::privilege::get_privilege_status,
+            commands::privilege::request_privilege_elevation,
+            commands::system::set_autostart_enabled,
+            commands::system::get_autostart_enabled,
+            commands::system::send_desktop_notification,
+            commands::system::pick_game_executable,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -244,12 +270,31 @@ mod tests {
         assert_eq!(opt.rankings[0].score, 96);
     }
 
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_command_handlers_execution() {
+        let _guard = TEST_LOCK.lock().await;
+        crate::hal::set_network_manager_override(Some(std::sync::Arc::new(
+            crate::hal::mock::MockNetworkManager::new(),
+        )));
         let adapters = commands::adapters::get_network_adapters().await.unwrap();
         assert!(adapters.len() >= 2);
         assert_eq!(adapters[0].name, "Ethernet");
 
+        let engine = crate::engine::TelemetryEngine::get_or_init();
+        engine
+            .record_probe_sample("Wi-Fi", Some(8.1), 30_000_000, 10_000_000, 512)
+            .await;
+        engine
+            .record_probe_sample("Wi-Fi", Some(10.3), 67_108_864, 19_398_656, 512)
+            .await;
+        engine
+            .record_probe_sample("Ethernet", Some(18.6), 60_000_000, 60_000_000, 1000)
+            .await;
+        engine
+            .record_probe_sample("Ethernet", Some(23.4), 131_072_000, 131_072_000, 1000)
+            .await;
         let metrics = commands::telemetry::get_live_metrics().await.unwrap();
         assert!(metrics.contains_key("Wi-Fi"));
         assert!(metrics.contains_key("Ethernet"));
@@ -258,7 +303,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opt.recommended_adapter, "Wi-Fi");
-        assert_eq!(opt.rankings[0].score, 96);
+        assert_eq!(opt.rankings[0].score, 78);
 
         let opt_tp =
             commands::routes::evaluate_optimal_route(Some("throughput".into()), None, None)
@@ -293,5 +338,135 @@ mod tests {
         let unlock = commands::firewall::emergency_unlock().await.unwrap();
         assert!(unlock.cleared);
         assert!(unlock.success);
+
+        crate::hal::set_network_manager_override(None);
+    }
+
+    #[tokio::test]
+    async fn test_get_network_adapters_empty_hal_returns_empty_vec_never_mock() {
+        let _guard = TEST_LOCK.lock().await;
+
+        let mock_mgr = std::sync::Arc::new(crate::hal::mock::MockNetworkManager::new());
+        // Clear all adapters in mock manager to simulate 0 physical interfaces discovered
+        mock_mgr.adapters.lock().unwrap().clear();
+        crate::hal::set_network_manager_override(Some(mock_mgr.clone()));
+
+        // Ensure TelemetryEngine's adapter cache (if initialized) is refreshed with empty list
+        if let Some(engine) = crate::engine::TelemetryEngine::global() {
+            let _ = engine.refresh_adapters().await;
+        }
+
+        let result = commands::adapters::get_network_adapters().await;
+        assert!(result.is_ok(), "Expected Ok result when HAL returns empty adapters");
+        let adapters = result.unwrap();
+        assert!(
+            adapters.is_empty(),
+            "Expected empty vector from live HAL enumeration, but got {} adapters",
+            adapters.len()
+        );
+
+        // Explicitly assert that none of the Priority 1/2 mock adapters are returned
+        let mock_ids = ["eth0", "wlan0", "usb0"];
+        for adapter in &adapters {
+            assert!(
+                !mock_ids.contains(&adapter.id.as_str()),
+                "Found unexpected mock adapter ID: {}",
+                adapter.id
+            );
+        }
+
+        crate::hal::set_network_manager_override(None);
+    }
+
+    #[tokio::test]
+    async fn test_get_network_adapters_hal_error_propagates() {
+        let _guard = TEST_LOCK.lock().await;
+
+        let mock_mgr = std::sync::Arc::new(crate::hal::mock::MockNetworkManager::new());
+        // Configure mock manager to return an error on enumerate_adapters
+        mock_mgr
+            .should_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::hal::set_network_manager_override(Some(mock_mgr.clone()));
+
+        // Ensure TelemetryEngine's adapter cache does not mask HAL failure
+        if let Some(engine) = crate::engine::TelemetryEngine::global() {
+            let empty_mgr = std::sync::Arc::new(crate::hal::mock::MockNetworkManager::new());
+            empty_mgr.adapters.lock().unwrap().clear();
+            crate::hal::set_network_manager_override(Some(empty_mgr));
+            let _ = engine.refresh_adapters().await;
+            crate::hal::set_network_manager_override(Some(mock_mgr.clone()));
+        }
+
+        let result = commands::adapters::get_network_adapters().await;
+        assert!(
+            result.is_err(),
+            "Expected error to propagate from HAL, but got Ok({:?})",
+            result
+        );
+        let err_msg = result.unwrap_err();
+        assert!(
+            err_msg.contains("Netlink enumeration failed"),
+            "Expected netlink failure message, got: {}",
+            err_msg
+        );
+
+        crate::hal::set_network_manager_override(None);
+    }
+
+    #[tokio::test]
+    async fn test_get_live_metrics_returns_live_or_empty_never_mock() {
+        let _guard = TEST_LOCK.lock().await;
+
+        let result = commands::telemetry::get_live_metrics().await;
+        assert!(result.is_ok(), "Expected Ok result from get_live_metrics");
+        let metrics = result.unwrap();
+
+        // If TelemetryEngine::global() is None in this process context, the returned map must be empty
+        if crate::engine::TelemetryEngine::global().is_none() {
+            assert!(
+                metrics.is_empty(),
+                "Expected empty metrics from get_live_metrics when engine is uninitialized, got {} items",
+                metrics.len()
+            );
+            let mock_keys = ["Wi-Fi", "Ethernet", "USB tethering"];
+            for key in &mock_keys {
+                assert!(
+                    !metrics.contains_key(*key),
+                    "Found unexpected mock metric key in uninitialized response: {}",
+                    key
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_live_metrics_live_probes_returned() {
+        let _guard = TEST_LOCK.lock().await;
+
+        let engine = crate::engine::TelemetryEngine::get_or_init();
+        let test_adapter = "test-live-probe-adapter";
+
+        // Record a distinctive live probe sample
+        engine
+            .record_probe_sample(test_adapter, Some(15.5), 100_000, 50_000, 1000)
+            .await;
+
+        let result = commands::telemetry::get_live_metrics().await;
+        assert!(
+            result.is_ok(),
+            "Expected Ok result when TelemetryEngine is active"
+        );
+        let metrics = result.unwrap();
+
+        assert!(
+            metrics.contains_key(test_adapter),
+            "Expected live metrics to contain test adapter '{}'",
+            test_adapter
+        );
+
+        let metric = metrics.get(test_adapter).unwrap();
+        assert_eq!(metric.latency_ms, 15.5);
+        assert_eq!(metric.throughput_mbps, Some(1000.0));
     }
 }

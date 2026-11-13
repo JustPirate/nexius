@@ -4,26 +4,84 @@
 //! Linux and Windows, and in-memory `MockNetworkManager` for headless/test environments.
 
 use async_trait::async_trait;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use crate::models::AdapterInfo;
+use crate::models::{AdapterInfo, DualStackInterfaceMetrics};
 
 pub mod linux;
+#[cfg(any(test, feature = "test-helpers"))]
 pub mod mock;
 pub mod windows;
 
-pub use mock::{MockFirewallManager, MockNetworkManager};
-
-#[cfg(target_os = "linux")]
 pub use linux::{LinuxFirewallManager, LinuxNetworkManager};
-
-#[cfg(target_os = "windows")]
+pub use linux::{
+    apply_netlink_metric_v6, hex_to_ipv6, parse_default_ipv6_routes, parse_ipv6_route_line,
+    ParsedIpv6Route,
+};
+#[cfg(any(test, feature = "test-helpers"))]
+#[deprecated(
+    since = "0.1.0",
+    note = "MockFirewallManager and MockNetworkManager are test doubles gated exclusively for test environments."
+)]
+#[allow(deprecated)]
+pub use mock::{MockFirewallManager, MockNetworkManager};
 pub use windows::{WindowsFirewallManager, WindowsNetworkManager};
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub use mock::{
-    MockFirewallManager as LinuxFirewallManager, MockFirewallManager as WindowsFirewallManager,
-};
+/// Thread-safe manager coordinating dual-stack (IPv4 + IPv6) interface route metrics.
+#[derive(Debug, Default)]
+pub struct DualStackRouteManager {
+    pub interfaces: Mutex<HashMap<String, DualStackInterfaceMetrics>>,
+}
+
+impl DualStackRouteManager {
+    pub fn new() -> Self {
+        let mut map = HashMap::new();
+        map.insert(
+            "Ethernet".to_string(),
+            DualStackInterfaceMetrics {
+                adapter_name: "Ethernet".to_string(),
+                ipv4_metric: 10,
+                ipv6_metric: 10,
+                has_global_v6: true,
+            },
+        );
+        map.insert(
+            "Wi-Fi".to_string(),
+            DualStackInterfaceMetrics {
+                adapter_name: "Wi-Fi".to_string(),
+                ipv4_metric: 25,
+                ipv6_metric: 25,
+                has_global_v6: true,
+            },
+        );
+        map.insert(
+            "Cellular".to_string(),
+            DualStackInterfaceMetrics {
+                adapter_name: "Cellular".to_string(),
+                ipv4_metric: 50,
+                ipv6_metric: 50,
+                has_global_v6: false,
+            },
+        );
+        Self {
+            interfaces: Mutex::new(map),
+        }
+    }
+
+    pub fn sync_dual_metrics(&self, adapter: &str, metric: u32) -> Result<(), String> {
+        let mut map = self.interfaces.lock().unwrap();
+        let entry = map.get_mut(adapter).ok_or_else(|| format!("Unknown adapter: {}", adapter))?;
+        entry.ipv4_metric = metric;
+        entry.ipv6_metric = metric;
+        Ok(())
+    }
+
+    pub fn get_metrics(&self, adapter: &str) -> Option<DualStackInterfaceMetrics> {
+        let map = self.interfaces.lock().unwrap();
+        map.get(adapter).cloned()
+    }
+}
 
 /// Trait defining the platform network adapter discovery and routing metric interface.
 #[async_trait]
@@ -36,15 +94,30 @@ pub trait NetworkManager: Send + Sync {
 
     /// Restores host default route metrics to baseline initial values.
     async fn restore_default_metrics(&self) -> Result<(), String>;
+
+    /// Tunes driver parameters and hardware link properties (power-save, offloading, moderation).
+    async fn tune_adapter_hardware(
+        &self,
+        adapter_name: &str,
+        config: &crate::models::AdapterTuningConfig,
+    ) -> Result<crate::models::AdapterTuningResult, String> {
+        let _ = (adapter_name, config);
+        Ok(crate::models::AdapterTuningResult {
+            success: true,
+            adapter_name: adapter_name.to_string(),
+            message: format!("Default hardware configuration applied for {}", adapter_name),
+            applied_settings: Vec::new(),
+        })
+    }
 }
 
-use std::sync::RwLock;
 
 /// Singleton container ensuring all callers share baseline metrics and route state.
 static GLOBAL_NETWORK_MANAGER: OnceLock<Arc<dyn NetworkManager>> = OnceLock::new();
 static NETWORK_MANAGER_OVERRIDE: RwLock<Option<Arc<dyn NetworkManager>>> = RwLock::new(None);
 
 /// Overrides the global NetworkManager with a mock or custom implementation (useful for tests).
+#[doc(hidden)]
 pub fn set_network_manager_override(mgr: Option<Arc<dyn NetworkManager>>) {
     if let Ok(mut guard) = NETWORK_MANAGER_OVERRIDE.write() {
         *guard = mgr;
@@ -93,15 +166,19 @@ pub fn is_physical_interface_name(name: &str) -> bool {
 pub fn create_network_manager() -> Arc<dyn NetworkManager> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(linux::LinuxNetworkManager::new())
+        Arc::new(LinuxNetworkManager::new())
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(windows::WindowsNetworkManager::new())
+        Arc::new(WindowsNetworkManager::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(all(not(any(target_os = "linux", target_os = "windows")), any(test, feature = "test-helpers")))]
     {
-        Arc::new(mock::MockNetworkManager::new())
+        Arc::new(MockNetworkManager::new())
+    }
+    #[cfg(all(not(any(target_os = "linux", target_os = "windows")), not(any(test, feature = "test-helpers"))))]
+    {
+        compile_error!("Nexus Net HAL is only supported on Linux and Windows platforms in production.");
     }
 }
 
@@ -149,6 +226,7 @@ static GLOBAL_FIREWALL_MANAGER: OnceLock<Arc<dyn FirewallManager>> = OnceLock::n
 static FIREWALL_MANAGER_OVERRIDE: RwLock<Option<Arc<dyn FirewallManager>>> = RwLock::new(None);
 
 /// Overrides the global FirewallManager with a mock or custom implementation (useful for tests).
+#[doc(hidden)]
 pub fn set_firewall_manager_override(mgr: Option<Arc<dyn FirewallManager>>) {
     if let Ok(mut guard) = FIREWALL_MANAGER_OVERRIDE.write() {
         *guard = mgr;
@@ -171,14 +249,18 @@ pub fn get_firewall_manager() -> Arc<dyn FirewallManager> {
 pub fn create_firewall_manager() -> Arc<dyn FirewallManager> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(linux::LinuxFirewallManager::new())
+        Arc::new(LinuxFirewallManager::new())
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(windows::WindowsFirewallManager::new())
+        Arc::new(WindowsFirewallManager::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(all(not(any(target_os = "linux", target_os = "windows")), any(test, feature = "test-helpers")))]
     {
-        Arc::new(mock::MockFirewallManager::new())
+        Arc::new(MockFirewallManager::new())
+    }
+    #[cfg(all(not(any(target_os = "linux", target_os = "windows")), not(any(test, feature = "test-helpers"))))]
+    {
+        compile_error!("Nexus Net HAL is only supported on Linux and Windows platforms in production.");
     }
 }

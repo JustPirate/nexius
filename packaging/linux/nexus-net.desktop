@@ -1,0 +1,22 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Nexus Net
+GenericName=Gaming Route Optimizer & Network Lockdown
+Comment=Zero-latency kernel policy routing and background traffic isolation for competitive gaming.
+Icon=nexus-net
+Exec=nexus-net %U
+Terminal=false
+Categories=Network;Game;Utility;
+Keywords=gaming;network;ping;latency;optimizer;firewall;nftables;
+StartupNotify=true
+StartupWMClass=nexus-net
+Actions=GamingMode;EmergencyUnlock;
+
+[Desktop Action GamingMode]
+Name=Launch in Gaming Lockdown Mode
+Exec=nexus-net --gaming-mode
+
+[Desktop Action EmergencyUnlock]
+Name=Emergency Firewall Unlock
+Exec=nexus-net --emergency-unlock

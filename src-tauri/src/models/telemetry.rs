@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-helpers"))]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,7 +29,13 @@ pub struct TelemetryTickEvent {
     pub timestamp: Option<u64>,
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 impl TelemetryMetric {
+    #[doc(hidden)]
+    #[deprecated(
+        since = "0.1.0",
+        note = "TelemetryMetric::mock_metrics() is deprecated under Milestone 12 and gated exclusively for test fixtures. Inaccessible in production release builds."
+    )]
     pub fn mock_metrics() -> HashMap<String, Self> {
         let mut map = HashMap::new();
         map.insert(

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterInfo {
@@ -28,7 +29,62 @@ pub struct AdapterInfo {
     pub is_default: Option<bool>,
 }
 
+/// Dual-stack IPv4/IPv6 interface metric status representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualStackInterfaceMetrics {
+    pub adapter_name: String,
+    pub ipv4_metric: u32,
+    pub ipv6_metric: u32,
+    pub has_global_v6: bool,
+}
+
+/// Hardware adapter tuning configuration parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AdapterTuningConfig {
+    #[serde(default)]
+    pub transmit_power: Option<String>,
+    #[serde(default)]
+    pub power_saving: Option<String>,
+    #[serde(default)]
+    pub band: Option<String>,
+    #[serde(default)]
+    pub roaming: Option<String>,
+    #[serde(default)]
+    pub channel_width: Option<String>,
+    #[serde(default)]
+    pub wireless_mode: Option<String>,
+    #[serde(default)]
+    pub flow_control: Option<String>,
+    #[serde(default)]
+    pub energy_efficient: Option<String>,
+    #[serde(default)]
+    pub speed_duplex: Option<String>,
+    #[serde(default)]
+    pub interrupt_moderation: Option<String>,
+    #[serde(default)]
+    pub rss: Option<String>,
+    #[serde(default)]
+    pub jumbo_frames: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, String>,
+}
+
+/// Structured outcome of applying adapter hardware configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterTuningResult {
+    pub success: bool,
+    pub adapter_name: String,
+    pub message: String,
+    pub applied_settings: Vec<String>,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
 impl AdapterInfo {
+    #[doc(hidden)]
+    #[deprecated(
+        since = "0.1.0",
+        note = "AdapterInfo::mock_adapters() is deprecated under Milestone 12 and gated exclusively for test fixtures. Inaccessible in production release builds."
+    )]
     pub fn mock_adapters() -> Vec<Self> {
         vec![
             Self {

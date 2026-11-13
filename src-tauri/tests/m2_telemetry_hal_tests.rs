@@ -268,8 +268,11 @@ fn test_bandwidth_differential_calculation() {
 // 4. Background Telemetry Engine & IPC Commands Tests
 // ============================================================================
 
+static M2_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn test_telemetry_engine_state_and_cadence() {
+    let _guard = M2_TEST_LOCK.lock().await;
     let engine = TelemetryEngine::get_or_init();
     assert!(!engine.is_gaming_session());
 
@@ -297,10 +300,24 @@ async fn test_telemetry_engine_state_and_cadence() {
 
 #[tokio::test]
 async fn test_commands_live_wiring() {
+    let _guard = M2_TEST_LOCK.lock().await;
+    nexus_net_lib::hal::set_network_manager_override(Some(std::sync::Arc::new(
+        nexus_net_lib::hal::mock::MockNetworkManager::new(),
+    )));
     let adapters = commands::adapters::get_network_adapters().await.unwrap();
     assert!(!adapters.is_empty());
     assert_eq!(adapters[0].name, "Ethernet");
 
+    let engine = nexus_net_lib::engine::TelemetryEngine::get_or_init();
+    engine
+        .record_probe_sample("Wi-Fi", Some(10.0), 100_000, 50_000, 512)
+        .await;
+    engine
+        .record_probe_sample("Wi-Fi", Some(12.0), 200_000, 100_000, 512)
+        .await;
+    engine
+        .record_probe_sample("Ethernet", Some(20.0), 200_000, 100_000, 1000)
+        .await;
     let metrics = commands::telemetry::get_live_metrics().await.unwrap();
     assert!(metrics.contains_key("Wi-Fi"));
     assert!(metrics.contains_key("Ethernet"));

@@ -9,6 +9,13 @@ default-run = "nexus-net"
 name = "nexus_net_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+test-helpers = []
+
+[dev-dependencies]
+nexus-net = { path = ".", features = ["test-helpers"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

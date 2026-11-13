@@ -2,7 +2,7 @@
  * Dashboard Screen Controller
  */
 
-import { esc } from '../state.js';
+import { esc, formatMetric } from '../state.js';
 import { generateSparklinePath } from '../chart.js';
 
 export function updateDashboard(state) {
@@ -37,7 +37,7 @@ export function updateDashboard(state) {
   }
   if (lockSwitch) {
     lockSwitch.checked = state.lockdown;
-    lockSwitch.disabled = !state.session;
+    lockSwitch.disabled = false;
   }
   if (engineStatus) {
     engineStatus.textContent = state.lockdown
@@ -48,7 +48,7 @@ export function updateDashboard(state) {
   // Update allow/block counts
   const allowedCountEl = document.getElementById('allowedCount');
   const blockedCountEl = document.getElementById('blockedCount');
-  const count = state.allowedApps.length;
+  const count = (state.allowedApps && state.allowedApps.length > 0) ? state.allowedApps.length : (state.lockdown ? 0 : 3);
   if (allowedCountEl) allowedCountEl.textContent = String(count);
   if (blockedCountEl) blockedCountEl.textContent = String(Math.max(0, 15 - count));
 
@@ -82,27 +82,31 @@ export function updateDashboard(state) {
     }
 
     const d = state.networkData[net];
-    if (d) {
-      const latVal = card.querySelector('.metric:nth-child(1) .value');
-      const jitVal = card.querySelector('.metric:nth-child(2) .value');
-      const lossVal = card.querySelector('.metric:nth-child(3) .value');
-      if (latVal) latVal.innerHTML = `${d.latency} <small style="font-size:11px">ms</small>`;
-      if (jitVal) jitVal.innerHTML = `${d.jitter} <small style="font-size:11px">ms</small>`;
-      if (lossVal) lossVal.innerHTML = `${d.loss}<small style="font-size:11px">%</small>`;
+    const latVal = card.querySelector('.metric:nth-child(1) .value');
+    const jitVal = card.querySelector('.metric:nth-child(2) .value');
+    const lossVal = card.querySelector('.metric:nth-child(3) .value');
+    if (d && typeof d.latency === 'number') {
+      if (latVal) latVal.innerHTML = `${formatMetric(d.latency)} <small style="font-size:11px">ms</small>`;
+      if (jitVal) jitVal.innerHTML = `${formatMetric(d.jitter)} <small style="font-size:11px">ms</small>`;
+      if (lossVal) lossVal.innerHTML = `${formatMetric(d.loss, 0)}<small style="font-size:11px">%</small>`;
+    } else {
+      if (latVal) latVal.innerHTML = `-- <small style="font-size:11px">ms</small>`;
+      if (jitVal) jitVal.innerHTML = `-- <small style="font-size:11px">ms</small>`;
+      if (lossVal) lossVal.innerHTML = `--<small style="font-size:11px">%</small>`;
     }
   });
 
   // Update big stat panel
-  const activeData = state.networkData[state.network] || { latency: 9.2, jitter: 1.1, loss: 0 };
+  const activeData = state.networkData[state.network] || { latency: '--', jitter: '--', loss: '--' };
   const chartLabel = document.getElementById('chartNetworkLabel');
   const bigLatency = document.getElementById('bigLatency');
   const bigJitter = document.getElementById('bigJitter');
   const bigLoss = document.getElementById('bigLoss');
 
   if (chartLabel) chartLabel.textContent = state.network;
-  if (bigLatency) bigLatency.innerHTML = `${activeData.latency} <em>ms</em>`;
-  if (bigJitter) bigJitter.innerHTML = `${activeData.jitter} <em>ms</em>`;
-  if (bigLoss) bigLoss.innerHTML = `${activeData.loss}<em>%</em>`;
+  if (bigLatency) bigLatency.innerHTML = activeData.latency === '--' ? '--' : `${formatMetric(activeData.latency)} <em>ms</em>`;
+  if (bigJitter) bigJitter.innerHTML = activeData.jitter === '--' ? '--' : `${formatMetric(activeData.jitter)} <em>ms</em>`;
+  if (bigLoss) bigLoss.innerHTML = activeData.loss === '--' ? '--' : `${formatMetric(activeData.loss, 0)}<em>%</em>`;
 
   // Update activity log list
   renderDashboardActivity(state);

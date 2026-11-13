@@ -1,5 +1,8 @@
 //! Mock Network Manager for In-Memory & CI Testing
 
+#![cfg(any(test, feature = "test-helpers"))]
+#![allow(deprecated)]
+
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,6 +11,10 @@ use std::sync::Mutex;
 use super::{FirewallManager, NetworkManager};
 use crate::models::AdapterInfo;
 
+#[deprecated(
+    since = "0.1.0",
+    note = "MockNetworkManager is an architectural HAL test double deprecated under Milestone 12 and gated exclusively for test environments."
+)]
 pub struct MockNetworkManager {
     pub adapters: Mutex<Vec<AdapterInfo>>,
     pub metric_assignments: Mutex<HashMap<String, u32>>,
@@ -132,8 +139,44 @@ impl NetworkManager for MockNetworkManager {
         }
         Ok(())
     }
+
+    async fn tune_adapter_hardware(
+        &self,
+        adapter_name: &str,
+        config: &crate::models::AdapterTuningConfig,
+    ) -> Result<crate::models::AdapterTuningResult, String> {
+        if self.should_fail.load(Ordering::SeqCst) {
+            return Err("Hardware tuning failed: device not ready".to_string());
+        }
+        let mut applied = Vec::new();
+        if let Some(ref p) = config.power_saving {
+            applied.push(format!("power_saving={}", p));
+        }
+        if let Some(ref t) = config.transmit_power {
+            applied.push(format!("transmit_power={}", t));
+        }
+        if let Some(ref r) = config.roaming {
+            applied.push(format!("roaming={}", r));
+        }
+        if let Some(ref f) = config.flow_control {
+            applied.push(format!("flow_control={}", f));
+        }
+        if let Some(ref im) = config.interrupt_moderation {
+            applied.push(format!("interrupt_moderation={}", im));
+        }
+        Ok(crate::models::AdapterTuningResult {
+            success: true,
+            adapter_name: adapter_name.to_string(),
+            message: format!("Successfully tuned {} hardware parameters on {}", applied.len(), adapter_name),
+            applied_settings: applied,
+        })
+    }
 }
 
+#[deprecated(
+    since = "0.1.0",
+    note = "MockFirewallManager is an architectural HAL test double deprecated under Milestone 12 and gated exclusively for test environments."
+)]
 pub struct MockFirewallManager {
     pub is_active: AtomicBool,
     pub rules_count: Mutex<u32>,
