@@ -82,3 +82,22 @@ pub struct RouteAutoSwitchedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<u64>,
 }
+
+/// Application-specific policy routing rule configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplicationRoute {
+    pub app_name: String,
+    pub target_adapter: String,
+    #[serde(default)]
+    pub block: bool,
+}
+
+/// Result returned from applying or modifying an application routing policy rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplicationRouteResult {
+    pub success: bool,
+    pub app_name: String,
+    pub target_adapter: String,
+    pub block: bool,
+    pub message: String,
+}

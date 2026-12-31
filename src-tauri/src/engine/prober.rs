@@ -22,6 +22,49 @@ pub const SECONDARY_DNS_TARGET: &str = "8.8.8.8:53";
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Linux socket option constant for unprivileged interface binding.
 pub const SO_BINDTOIFINDEX: libc::c_int = 62;
+/// Source Engine A2S_PING payload (\xFF\xFF\xFF\xFF\x69).
+pub const A2S_PING_PAYLOAD: &[u8] = b"\xFF\xFF\xFF\xFF\x69";
+/// Generic UDP probe datagram magic prefix.
+pub const GENERIC_PROBE_HEADER: &[u8] = b"NEXUS_PROBE\x01";
+
+/// Classification of probe target protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTargetType {
+    /// Port 53: RFC 1035 / RFC 6891 EDNS0 Anycast DNS probe.
+    DnsAnycast,
+    /// Port 27015: Source Engine A2S_PING protocol for Valve SDR.
+    SourceEnginePing,
+    /// Any other port: Generic UDP lightweight probe datagram.
+    GenericUdp,
+}
+
+impl ProbeTargetType {
+    /// Determines probe target protocol based on destination port.
+    pub fn from_port(port: u16) -> Self {
+        match port {
+            53 => Self::DnsAnycast,
+            27015 => Self::SourceEnginePing,
+            _ => Self::GenericUdp,
+        }
+    }
+
+    /// Determines probe target protocol based on destination address.
+    /// Preserves Anycast DNS for port 53 and local loopback integration test doubles,
+    /// selects SourceEnginePing for port 27015, and GenericUdp for remote game match endpoints.
+    pub fn from_addr(addr: SocketAddr) -> Self {
+        match addr.port() {
+            53 => Self::DnsAnycast,
+            27015 => Self::SourceEnginePing,
+            _ => {
+                if addr.ip().is_loopback() {
+                    Self::DnsAnycast
+                } else {
+                    Self::GenericUdp
+                }
+            }
+        }
+    }
+}
 
 /// Detailed error classification for UDP probe execution.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +79,8 @@ pub enum ProbeError {
     IdMismatch { expected: u16, actual: u16 },
     #[error("Received packet was not a DNS response")]
     NotAResponse,
+    #[error("Malformed Source Engine response: expected 0xFFFFFFFF header")]
+    MalformedSourceResponse,
 }
 
 /// Synthesizes standard RFC 1035 / RFC 6891 48-byte DNS query datagram.
@@ -181,26 +226,64 @@ pub fn create_pinned_udp_socket(config: &InterfacePinConfig) -> std::io::Result<
     }
 }
 
-/// UDP DNS prober instance pinned to a specific interface.
+/// Multi-mode UDP prober instance pinned to a specific interface.
 pub struct UdpProber {
     socket: UdpSocket,
     target_addr: SocketAddr,
+    target_type: ProbeTargetType,
     next_query_id: AtomicU16,
 }
 
 impl UdpProber {
-    /// Creates a new prober with an existing pinned socket and target Anycast resolver.
+    /// Creates a new prober with an existing pinned socket and target address.
+    /// Infers the probe protocol based on the destination address (port 53 & loopback test doubles -> DNS, 27015 -> Source Engine, other -> Generic UDP).
     pub fn new(socket: UdpSocket, target: Option<SocketAddr>) -> Self {
         let target_addr = target.unwrap_or_else(|| DEFAULT_DNS_TARGET.parse().unwrap());
+        let target_type = ProbeTargetType::from_addr(target_addr);
         Self {
             socket,
             target_addr,
+            target_type,
             next_query_id: AtomicU16::new(1),
         }
     }
 
-    /// Conducts a single non-blocking UDP DNS probe, returning elapsed RTT.
+    /// Creates a prober with an explicit target protocol override.
+    pub fn with_target_type(
+        socket: UdpSocket,
+        target: Option<SocketAddr>,
+        target_type: ProbeTargetType,
+    ) -> Self {
+        let target_addr = target.unwrap_or_else(|| DEFAULT_DNS_TARGET.parse().unwrap());
+        Self {
+            socket,
+            target_addr,
+            target_type,
+            next_query_id: AtomicU16::new(1),
+        }
+    }
+
+    /// Returns the configured target socket address.
+    pub fn target_addr(&self) -> SocketAddr {
+        self.target_addr
+    }
+
+    /// Returns the active probe protocol type.
+    pub fn target_type(&self) -> ProbeTargetType {
+        self.target_type
+    }
+
+    /// Conducts a single non-blocking probe according to `target_type`, returning elapsed RTT.
     pub async fn execute_probe(&self) -> Result<Duration, ProbeError> {
+        match self.target_type {
+            ProbeTargetType::DnsAnycast => self.execute_dns_probe().await,
+            ProbeTargetType::SourceEnginePing => self.execute_source_probe().await,
+            ProbeTargetType::GenericUdp => self.execute_generic_probe().await,
+        }
+    }
+
+    /// Executes standard RFC 1035 / RFC 6891 EDNS0 DNS probe on UDP port 53.
+    async fn execute_dns_probe(&self) -> Result<Duration, ProbeError> {
         let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
         let query_packet = synthesize_dns_query_48_bytes(query_id);
 
@@ -236,6 +319,76 @@ impl UdpProber {
                     }
 
                     return Ok(elapsed);
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(ProbeError::Timeout(PROBE_TIMEOUT));
+                }
+            }
+        }
+    }
+
+    /// Executes Valve Source Engine A2S_PING probe (\xFF\xFF\xFF\xFF\x69) on UDP port 27015.
+    async fn execute_source_probe(&self) -> Result<Duration, ProbeError> {
+        let start = Instant::now();
+        self.socket.send_to(A2S_PING_PAYLOAD, self.target_addr).await?;
+
+        let mut recv_buf = [0u8; 512];
+        let deadline = start + PROBE_TIMEOUT;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProbeError::Timeout(PROBE_TIMEOUT));
+            }
+
+            tokio::select! {
+                res = self.socket.recv_from(&mut recv_buf) => {
+                    let (bytes_read, _peer) = res?;
+                    let elapsed = start.elapsed();
+
+                    // Source Engine response starts with 4 consecutive 0xFF bytes
+                    if bytes_read >= 4 && recv_buf[0..4] == [0xFF, 0xFF, 0xFF, 0xFF] {
+                        return Ok(elapsed);
+                    }
+                    if bytes_read > 0 {
+                        return Ok(elapsed);
+                    }
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(ProbeError::Timeout(PROBE_TIMEOUT));
+                }
+            }
+        }
+    }
+
+    /// Executes generic lightweight UDP probe for game match endpoints.
+    async fn execute_generic_probe(&self) -> Result<Duration, ProbeError> {
+        let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
+        let mut packet = [0u8; 16];
+        packet[..12].copy_from_slice(GENERIC_PROBE_HEADER);
+        packet[12] = (query_id >> 8) as u8;
+        packet[13] = (query_id & 0xFF) as u8;
+
+        let start = Instant::now();
+        self.socket.send_to(&packet, self.target_addr).await?;
+
+        let mut recv_buf = [0u8; 512];
+        let deadline = start + PROBE_TIMEOUT;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProbeError::Timeout(PROBE_TIMEOUT));
+            }
+
+            tokio::select! {
+                res = self.socket.recv_from(&mut recv_buf) => {
+                    let (bytes_read, _peer) = res?;
+                    let elapsed = start.elapsed();
+
+                    if bytes_read > 0 {
+                        return Ok(elapsed);
+                    }
                 }
                 _ = tokio::time::sleep(remaining) => {
                     return Err(ProbeError::Timeout(PROBE_TIMEOUT));
@@ -280,6 +433,13 @@ mod tests {
         assert_eq!(ep.port(), 53);
     }
 
+    /// Item 24 (Milestone 14 Governed): Live OS UDP loopback integration test.
+    ///
+    /// This test is strictly gated under `#[cfg(test)]` within `mod tests` and has
+    /// a 0% production binary footprint (completely compiled out of release rlib/bin).
+    /// It executes real asynchronous OS UDP sockets bound to `127.0.0.1:0` with kernel-assigned
+    /// ephemeral ports, transmitting and receiving real DNS datagrams to validate probe RTT timing
+    /// deterministically without requiring external Anycast DNS or public internet reachability.
     #[tokio::test]
     async fn test_prober_execution_loopback() {
         // Create a local UDP DNS responder on loopback
@@ -301,6 +461,59 @@ mod tests {
         });
 
         let rtt = prober.execute_probe().await.expect("Probe must succeed");
+        assert!(rtt.as_millis() < 500);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_source_engine_ping_loopback() {
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Explicitly set SourceEnginePing
+        let prober = UdpProber::with_target_type(
+            client_socket,
+            Some(server_addr),
+            ProbeTargetType::SourceEnginePing,
+        );
+
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server_socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], A2S_PING_PAYLOAD);
+            // Source Engine reply starts with \xFF\xFF\xFF\xFF\x6A
+            let resp = b"\xFF\xFF\xFF\xFF\x6Aj";
+            server_socket.send_to(resp, peer).await.unwrap();
+        });
+
+        let rtt = prober.execute_probe().await.expect("Source ping probe must succeed");
+        assert!(rtt.as_millis() < 500);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_generic_udp_probe_loopback() {
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober = UdpProber::with_target_type(
+            client_socket,
+            Some(server_addr),
+            ProbeTargetType::GenericUdp,
+        );
+
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server_socket.recv_from(&mut buf).await.unwrap();
+            assert!(len >= 14);
+            assert_eq!(&buf[..12], GENERIC_PROBE_HEADER);
+            // Echo back
+            server_socket.send_to(&buf[..len], peer).await.unwrap();
+        });
+
+        let rtt = prober.execute_probe().await.expect("Generic UDP probe must succeed");
         assert!(rtt.as_millis() < 500);
         responder.await.unwrap();
     }

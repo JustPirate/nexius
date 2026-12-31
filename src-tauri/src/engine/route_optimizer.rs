@@ -210,8 +210,20 @@ pub fn generate_candidate_rationale(
 }
 
 // ============================================================================
-// 2. Anti-Flapping Auto-Routing Daemon State Machine
+// 2. Anti-Flapping Auto-Routing Daemon State Machine & Session Preservation
 // ============================================================================
+
+/// Normalized score sample for candidate adapters.
+pub type ScoreSample = u32;
+
+/// Represents a route switch held in deferred state during an active gaming session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredSwitch {
+    pub candidate_adapter: String,
+    pub score_delta: f64,
+    pub hold_duration_reached: Instant,
+    pub reason: String,
+}
 
 pub struct AutoRoutingDaemon {
     pub active_adapter: String,
@@ -223,6 +235,8 @@ pub struct AutoRoutingDaemon {
     pub last_switch_time: Option<Instant>,
     pub consecutive_probe_losses: HashMap<String, u32>,
     pub link_carrier_up: HashMap<String, bool>,
+    pub session_active: bool,
+    pub pending_deferred_switch: Option<DeferredSwitch>,
 }
 
 impl AutoRoutingDaemon {
@@ -237,7 +251,17 @@ impl AutoRoutingDaemon {
             last_switch_time: None,
             consecutive_probe_losses: HashMap::new(),
             link_carrier_up: HashMap::new(),
+            session_active: false,
+            pending_deferred_switch: None,
         }
+    }
+
+    pub fn set_gaming_session(&mut self, active: bool) {
+        self.session_active = active;
+    }
+
+    pub fn is_gaming_session(&self) -> bool {
+        self.session_active
     }
 
     pub fn set_link_carrier(&mut self, adapter: &str, is_up: bool) {
@@ -264,6 +288,7 @@ impl AutoRoutingDaemon {
         scores: &HashMap<String, u32>,
     ) -> Option<(String, String, String)> {
         // 1. FAST FAILOVER CHECK ON ACTIVE ADAPTER (Highest Priority)
+        // Instant failover overrides gaming session lock because the active interface is dead.
         let active_down = self
             .link_carrier_up
             .get(&self.active_adapter)
@@ -304,6 +329,7 @@ impl AutoRoutingDaemon {
                 self.active_adapter = new_adapter.clone();
                 self.last_switch_time = Some(now);
                 self.candidate_advantage_start = None;
+                self.pending_deferred_switch = None;
                 let reason = if active_down {
                     format!("Carrier loss detected on active interface {}", old)
                 } else {
@@ -363,37 +389,88 @@ impl AutoRoutingDaemon {
             }
         }
 
-        // 4. DEBOUNCE HOLD TIMER EVALUATION
+        // 4. DEBOUNCE HOLD TIMER EVALUATION & SESSION HYSTERESIS
         if let Some((cand, delta)) = best_candidate {
             if let Some((ref tracking_cand, start_time)) = self.candidate_advantage_start {
                 if tracking_cand == cand {
                     if now.saturating_duration_since(start_time) >= self.hold_time_required {
-                        // Hold duration (>= 5.0s) satisfied! Execute switch!
-                        let old = self.active_adapter.clone();
-                        let new_adapter = cand.clone();
-                        self.previous_adapter = Some(old.clone());
-                        self.active_adapter = new_adapter.clone();
-                        self.last_switch_time = Some(now);
-                        self.candidate_advantage_start = None;
-                        let reason = format!(
-                            "{} score exceeded {} by {:.0}% for > 5.0s",
-                            new_adapter, old, delta
-                        );
-                        return Some((old, new_adapter, reason));
+                        // Hold duration (>= 5.0s) satisfied!
+                        if self.session_active {
+                            // Mid-match session preservation: DEFER physical default route switch!
+                            let reason = format!(
+                                "{} score exceeded {} by {:.0}% for > 5.0s, holding mid-match",
+                                cand, self.active_adapter, delta
+                            );
+                            self.pending_deferred_switch = Some(DeferredSwitch {
+                                candidate_adapter: cand.clone(),
+                                score_delta: delta,
+                                hold_duration_reached: now,
+                                reason,
+                            });
+                            log::info!(
+                                "AutoRoutingDaemon: Route switch to {} deferred to preserve active game session",
+                                cand
+                            );
+                            return None;
+                        } else {
+                            // Hold duration satisfied and not in active session: execute switch!
+                            let old = self.active_adapter.clone();
+                            let new_adapter = cand.clone();
+                            self.previous_adapter = Some(old.clone());
+                            self.active_adapter = new_adapter.clone();
+                            self.last_switch_time = Some(now);
+                            self.candidate_advantage_start = None;
+                            self.pending_deferred_switch = None;
+                            let reason = format!(
+                                "{} score exceeded {} by {:.0}% for > 5.0s",
+                                new_adapter, old, delta
+                            );
+                            return Some((old, new_adapter, reason));
+                        }
                     }
                 } else {
                     // Different candidate became top contender; reset timer
                     self.candidate_advantage_start = Some((cand.clone(), now));
+                    self.pending_deferred_switch = None;
                 }
             } else {
                 // Advantage first detected: start 5.0s timer
                 self.candidate_advantage_start = Some((cand.clone(), now));
             }
         } else {
-            // Delta dropped below threshold: reset hold timer
+            // Delta dropped below threshold: reset hold timer and pending switch
             self.candidate_advantage_start = None;
+            self.pending_deferred_switch = None;
         }
 
+        None
+    }
+
+    /// Called when an active gaming match concludes: commits any deferred route switch (soft handover).
+    pub fn notify_session_ended(&mut self) -> Option<(String, String, String)> {
+        self.session_active = false;
+        if let Some(deferred) = self.pending_deferred_switch.take() {
+            let is_down = self
+                .link_carrier_up
+                .get(&deferred.candidate_adapter)
+                .map(|up| !*up)
+                .unwrap_or(false);
+            let consec_losses = self
+                .consecutive_probe_losses
+                .get(&deferred.candidate_adapter)
+                .copied()
+                .unwrap_or(0);
+            if !is_down && consec_losses < 3 {
+                let old = self.active_adapter.clone();
+                let new_adapter = deferred.candidate_adapter;
+                self.previous_adapter = Some(old.clone());
+                self.active_adapter = new_adapter.clone();
+                self.last_switch_time = Some(Instant::now());
+                self.candidate_advantage_start = None;
+                let reason = format!("Post-match handover: {}", deferred.reason);
+                return Some((old, new_adapter, reason));
+            }
+        }
         None
     }
 }
@@ -479,6 +556,33 @@ impl RouteOptimizerEngine {
     pub async fn get_previous_adapter(&self) -> Option<String> {
         let guard = self.daemon.read().await;
         guard.previous_adapter.clone()
+    }
+
+    pub async fn set_gaming_session(&self, active: bool) {
+        let mut guard = self.daemon.write().await;
+        guard.set_gaming_session(active);
+    }
+
+    pub async fn is_gaming_session_active(&self) -> bool {
+        let guard = self.daemon.read().await;
+        guard.session_active
+    }
+
+    pub async fn get_pending_deferred_switch(&self) -> Option<DeferredSwitch> {
+        let guard = self.daemon.read().await;
+        guard.pending_deferred_switch.clone()
+    }
+
+    pub async fn notify_session_ended(&self) -> Option<(String, String, String)> {
+        let switch_action = {
+            let mut daemon = self.daemon.write().await;
+            daemon.notify_session_ended()
+        };
+        if let Some((old_adapter, new_adapter, reason)) = switch_action.clone() {
+            self.execute_route_switch(&old_adapter, &new_adapter, reason)
+                .await;
+        }
+        switch_action
     }
 
     pub async fn notify_manual_switch(&self, adapter: &str, _reason: String) {
@@ -931,5 +1035,84 @@ mod tests {
         assert!(res.is_none());
         // Hold timer tracking remains intact
         assert!(daemon.candidate_advantage_start.is_some());
+    }
+
+    #[test]
+    fn test_daemon_mid_match_session_preservation_deferral() {
+        let mut daemon = AutoRoutingDaemon::new("Wi-Fi".to_string());
+        daemon.set_gaming_session(true);
+        let t0 = Instant::now();
+        let mut scores = HashMap::new();
+        scores.insert("Wi-Fi".to_string(), 60);
+        scores.insert("Ethernet".to_string(), 85); // +25 delta
+
+        // t0: hold timer starts
+        assert!(daemon.evaluate_switch(t0, &scores).is_none());
+        assert!(daemon.pending_deferred_switch.is_none());
+
+        // t0 + 5.1s: hold duration reached, but gaming session active -> DEFERRED!
+        let t1 = t0 + Duration::from_millis(5100);
+        let res = daemon.evaluate_switch(t1, &scores);
+        assert!(res.is_none(), "Must not switch default route mid-match");
+        assert!(daemon.pending_deferred_switch.is_some());
+        let deferred = daemon.pending_deferred_switch.as_ref().unwrap();
+        assert_eq!(deferred.candidate_adapter, "Ethernet");
+        assert_eq!(daemon.active_adapter, "Wi-Fi", "Active adapter must remain unchanged");
+
+        // When match concludes: commit soft handover
+        let handover = daemon.notify_session_ended();
+        assert!(handover.is_some());
+        let (old, new_ad, reason) = handover.unwrap();
+        assert_eq!(old, "Wi-Fi");
+        assert_eq!(new_ad, "Ethernet");
+        assert!(reason.contains("Post-match handover"));
+        assert_eq!(daemon.active_adapter, "Ethernet");
+        assert!(daemon.pending_deferred_switch.is_none());
+    }
+
+    #[test]
+    fn test_daemon_emergency_failover_during_match_overrides_session() {
+        let mut daemon = AutoRoutingDaemon::new("Wi-Fi".to_string());
+        daemon.set_gaming_session(true);
+        let t0 = Instant::now();
+        let mut scores = HashMap::new();
+        scores.insert("Wi-Fi".to_string(), 80);
+        scores.insert("Ethernet".to_string(), 75);
+
+        // Active carrier drops during active match
+        daemon.set_link_carrier("Wi-Fi", false);
+        daemon.set_link_carrier("Ethernet", true);
+
+        let res = daemon.evaluate_switch(t0, &scores);
+        assert!(res.is_some(), "Carrier drop must trigger immediate failover even mid-match");
+        let (old, new_ad, reason) = res.unwrap();
+        assert_eq!(old, "Wi-Fi");
+        assert_eq!(new_ad, "Ethernet");
+        assert!(reason.contains("Carrier loss detected"));
+        assert_eq!(daemon.active_adapter, "Ethernet");
+    }
+
+    #[test]
+    fn test_daemon_emergency_failover_3_probe_losses_during_match() {
+        let mut daemon = AutoRoutingDaemon::new("Wi-Fi".to_string());
+        daemon.set_gaming_session(true);
+        let t0 = Instant::now();
+        let mut scores = HashMap::new();
+        scores.insert("Wi-Fi".to_string(), 80);
+        scores.insert("Ethernet".to_string(), 75);
+
+        daemon.set_link_carrier("Wi-Fi", true);
+        daemon.set_link_carrier("Ethernet", true);
+        daemon.record_probe_result("Wi-Fi", false);
+        daemon.record_probe_result("Wi-Fi", false);
+        daemon.record_probe_result("Wi-Fi", false);
+
+        let res = daemon.evaluate_switch(t0, &scores);
+        assert!(res.is_some(), "3 probe losses must trigger immediate failover even mid-match");
+        let (old, new_ad, reason) = res.unwrap();
+        assert_eq!(old, "Wi-Fi");
+        assert_eq!(new_ad, "Ethernet");
+        assert!(reason.contains("3 consecutive lost probes detected"));
+        assert_eq!(daemon.active_adapter, "Ethernet");
     }
 }

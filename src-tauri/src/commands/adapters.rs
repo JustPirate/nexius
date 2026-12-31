@@ -1,6 +1,6 @@
 use crate::engine::TelemetryEngine;
 use crate::hal::{get_adapter_tuner, get_network_manager};
-use crate::models::{AdapterInfo, AdapterProperty};
+use crate::models::{AdapterInfo, AdapterProperty, AdapterTuningConfig, AdapterTuningResult};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_network_adapters() -> Result<Vec<AdapterInfo>, String> {
@@ -69,3 +69,13 @@ pub async fn reset_adapter_properties(
     tuner.reset_properties(&resolved).await?;
     tuner.get_advanced_properties(&resolved).await
 }
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_adapter_hardware_config(
+    adapter_name: String,
+    config: AdapterTuningConfig,
+) -> Result<AdapterTuningResult, String> {
+    let manager = get_network_manager();
+    manager.tune_adapter_hardware(&adapter_name, &config).await
+}
+

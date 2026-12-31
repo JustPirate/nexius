@@ -4,7 +4,7 @@
 //! rolling statistics calculation, and live `telemetry://tick` event streaming to Tauri webviews.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,6 +37,7 @@ pub struct TelemetryEngine {
     buffers: RwLock<HashMap<String, RollingBuffer>>,
     bandwidth_history: RwLock<HashMap<String, BandwidthSample>>,
     latest_metrics: RwLock<HashMap<String, TelemetryMetric>>,
+    target_probe_endpoint: RwLock<Option<SocketAddr>>,
     session_active: AtomicBool,
     adaptive_probes: AtomicBool,
     shutdown_tx: broadcast::Sender<()>,
@@ -60,6 +61,7 @@ impl TelemetryEngine {
             buffers: RwLock::new(HashMap::new()),
             bandwidth_history: RwLock::new(HashMap::new()),
             latest_metrics: RwLock::new(HashMap::new()),
+            target_probe_endpoint: RwLock::new(None),
             session_active: AtomicBool::new(false),
             adaptive_probes: AtomicBool::new(true),
             shutdown_tx,
@@ -134,6 +136,23 @@ impl TelemetryEngine {
         } else {
             Duration::from_millis(2000)
         }
+    }
+
+    /// Configures a dynamic target endpoint for targeted game match probing.
+    /// If None, probing reverts to the default Anycast DNS resolver (`1.1.1.1:53`).
+    pub async fn set_target_probe_endpoint(&self, target: Option<SocketAddr>) {
+        let mut guard = self.target_probe_endpoint.write().await;
+        *guard = target;
+        log::info!(
+            "TelemetryEngine dynamic probe target updated to: {:?}",
+            target
+        );
+    }
+
+    /// Retrieves the currently configured dynamic probe target, if any.
+    pub async fn get_target_probe_endpoint(&self) -> Option<SocketAddr> {
+        let guard = self.target_probe_endpoint.read().await;
+        *guard
     }
 
     /// Retrieves current snapshot of all active adapter telemetry metrics.
@@ -316,18 +335,22 @@ impl TelemetryEngine {
 
                         // Concurrently probe all candidate adapters
                         let mut set = tokio::task::JoinSet::new();
+                        let target_opt = engine.get_target_probe_endpoint().await;
 
                         for adapter in adapters {
                             let eng = engine.clone();
+                            let target = target_opt;
                             set.spawn(async move {
-                                let (sample, curr_rx, curr_tx) = Self::probe_adapter(&adapter).await;
+                                let (sample, curr_rx, curr_tx) =
+                                    Self::probe_adapter(&adapter, target).await;
                                 eng.record_probe_sample(
                                     &adapter.name,
                                     sample,
                                     curr_rx,
                                     curr_tx,
                                     adapter.link_speed_mbps,
-                                ).await;
+                                )
+                                .await;
                             });
                         }
 
@@ -352,7 +375,10 @@ impl TelemetryEngine {
     }
 
     /// Executes an isolated probe and counter read for a specific candidate adapter.
-    async fn probe_adapter(adapter: &AdapterInfo) -> (Option<f64>, u64, u64) {
+    async fn probe_adapter(
+        adapter: &AdapterInfo,
+        target_opt: Option<SocketAddr>,
+    ) -> (Option<f64>, u64, u64) {
         #[cfg(target_os = "linux")]
         let (ifindex, curr_rx, curr_tx) = {
             let mut rx = 0u64;
@@ -399,11 +425,11 @@ impl TelemetryEngine {
         let socket_res = create_pinned_udp_socket(&pin_config);
         let sample = match socket_res {
             Ok(socket) => {
-                let prober = UdpProber::new(socket, None);
+                let prober = UdpProber::new(socket, target_opt);
                 match prober.execute_probe().await {
                     Ok(rtt) => Some(rtt.as_secs_f64() * 1000.0),
                     Err(e) => {
-                        log::debug!("Probe failed on adapter {}: {e}", adapter.name);
+                        log::debug!("Probe failed on adapter {} to {:?}: {e}", adapter.name, target_opt);
                         None
                     }
                 }

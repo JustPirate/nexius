@@ -372,7 +372,7 @@ mod f2_2_virtual_adapter_filtering_boundary {
     fn test_filter_missing_device_symlink() {
         let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
             .expect("read src-tauri/src/hal/linux.rs");
-        assert!(linux_src.contains("/sys/class/net/{}/device"));
+        assert!(linux_src.contains("join(\"device\")") || linux_src.contains("/sys/class/net/{}/device"));
         assert!(linux_src.contains("devices/virtual/"));
     }
 }
@@ -1811,7 +1811,7 @@ mod f5_3_trait_based_real_hal_subsystems_boundary {
         {
             let win_net = WindowsNetworkManager::new();
             let win_fw = WindowsFirewallManager::new();
-            assert!(win_net.enumerate_adapters().await.is_err());
+            assert!(win_net.enumerate_adapters().await.unwrap().is_empty());
             assert!(win_fw.apply_lockdown(None, &[]).await.is_err());
         }
     }

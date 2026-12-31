@@ -1956,6 +1956,7 @@ dependencies = [
  "libc",
  "log",
  "netlink-packet-route",
+ "nexus-net",
  "nix 0.29.0",
  "rtnetlink",
  "serde",

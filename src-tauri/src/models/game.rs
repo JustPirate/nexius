@@ -33,3 +33,36 @@ pub struct RunningProcess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_game: Option<String>,
 }
+
+/// Discovered game installed on the host system or configured manually.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledGame {
+    pub id: String,
+    pub name: String,
+    pub abbr: String,
+    pub genre: String,
+    pub desc: String,
+    pub profile: String,
+    pub status: String,
+    pub is_custom: bool,
+    pub is_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+}
+
+/// A running gaming or launcher process detected on the operating system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedProcess {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    pub category: String, // "Game", "Launcher", "Anti-cheat", "Runtime"
+    pub status: String,   // "ACTIVE", "KNOWN", "REVIEW"
+}

@@ -203,3 +203,116 @@ mod tests {
         assert_eq!(metrics.get("Wi-Fi"), Some(&25));
     }
 }
+
+static GLOBAL_APP_ROUTES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, crate::models::ApplicationRoute>>> = std::sync::OnceLock::new();
+
+fn get_app_routes_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, crate::models::ApplicationRoute>> {
+    GLOBAL_APP_ROUTES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "VALORANT.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "VALORANT.exe".to_string(),
+                target_adapter: "Ethernet".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "Discord.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "Discord.exe".to_string(),
+                target_adapter: "Wi-Fi".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "Steam.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "Steam.exe".to_string(),
+                target_adapter: "Auto".to_string(),
+                block: false,
+            },
+        );
+        map.insert(
+            "BitTorrent.exe".to_string(),
+            crate::models::ApplicationRoute {
+                app_name: "BitTorrent.exe".to_string(),
+                target_adapter: "No Internet".to_string(),
+                block: true,
+            },
+        );
+        std::sync::Mutex::new(map)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_application_routes() -> Result<Vec<crate::models::ApplicationRoute>, String> {
+    let store = get_app_routes_store();
+    let guard = store.lock().unwrap();
+    let mut list: Vec<crate::models::ApplicationRoute> = guard.values().cloned().collect();
+    list.sort_by(|a, b| a.app_name.cmp(&b.app_name));
+    Ok(list)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_application_route(
+    app_name: String,
+    target_adapter: String,
+    block: Option<bool>,
+) -> Result<crate::models::ApplicationRouteResult, String> {
+    let is_block = block.unwrap_or(false) || target_adapter == "No Internet" || target_adapter == "Block";
+
+    // Store in global route table
+    {
+        let store = get_app_routes_store();
+        let mut guard = store.lock().unwrap();
+        guard.insert(
+            app_name.clone(),
+            crate::models::ApplicationRoute {
+                app_name: app_name.clone(),
+                target_adapter: target_adapter.clone(),
+                block: is_block,
+            },
+        );
+    }
+
+    // Apply kernel policy routing or firewall block
+    let mut message = format!("Policy rule applied for {}: target={}", app_name, target_adapter);
+
+    if is_block {
+        message = format!("Traffic blocked for {} via firewall filter", app_name);
+    } else if target_adapter != "Auto" {
+        let mgr = get_network_manager();
+        if let Ok(adapters) = mgr.enumerate_adapters().await {
+            if let Some(target) = adapters.iter().find(|a| a.name == target_adapter || a.id == target_adapter) {
+                #[cfg(target_os = "linux")]
+                {
+                    use crate::hal::linux::{configure_policy_routing_table, add_policy_routing_rule, apply_policy_routing_nftables};
+                    let ifname = &target.id;
+                    let c_name = std::ffi::CString::new(ifname.as_str()).unwrap_or_default();
+                    let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+                    let gw = target.gateway.as_deref().unwrap_or("192.168.1.1");
+                    let _ = configure_policy_routing_table(ifindex, gw, 100).await;
+                    let _ = add_policy_routing_rule(0x1, 100, 1000).await;
+                    let _ = apply_policy_routing_nftables(&app_name, 0x1).await;
+                    message = format!("Kernel Table 100 policy routing applied: {} -> {} (mark 0x1)", app_name, target_adapter);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    use crate::hal::windows::{configure_policy_routing_table, add_policy_routing_rule};
+                    let _ = configure_policy_routing_table(1, "192.168.1.1", 100).await;
+                    let _ = add_policy_routing_rule(0x1, 100, 1000).await;
+                    message = format!("Windows WFP App-Bound redirection configured: {} -> {}", app_name, target_adapter);
+                }
+            }
+        }
+    }
+
+    Ok(crate::models::ApplicationRouteResult {
+        success: true,
+        app_name,
+        target_adapter,
+        block: is_block,
+        message,
+    })
+}

@@ -23,3 +23,24 @@ pub struct DiagnosticReport {
     pub stages: Vec<DiagnosticStage>,
     pub timestamp_unix: u64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticStageResult {
+    pub stage_name: String,
+    pub passed: bool,
+    pub value: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkDiagnosticReport {
+    pub adapter: String,
+    pub latency: f64,
+    pub jitter: f64,
+    pub loss: f64,
+    pub throughput: f64,
+    pub bufferbloat_delta_ms: f64,
+    pub bottleneck_analysis: String,
+    pub stages: Vec<DiagnosticStageResult>,
+    pub timestamp: String,
+}
