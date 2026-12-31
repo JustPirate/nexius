@@ -2,17 +2,43 @@
  * Diagnostics Screen Controller
  */
 
+import { esc } from '../state.js';
+
+function stagePillClass(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'passed' || s === 'ok') return 'good';
+  if (s === 'failed' || s === 'warn') return 'red';
+  return '';
+}
+
 export function render(state) {
   const d = state.lastDiag;
-  const currentNetData = state.networkData[state.network] || { latency: 9.2, jitter: 1.1, loss: 0 };
-  const currentThroughput = state.throughputMap[state.network] || 512;
+  const currentNetData = state.network ? state.networkData?.[state.network] : null;
+  const currentThroughput = state.network ? state.throughputMap?.[state.network] : null;
+
+  const lat = d ? d.measured_latency_ms : (currentNetData?.latency ?? null);
+  const jit = d ? d.measured_jitter_ms : (currentNetData?.jitter ?? null);
+  const loss = d ? d.measured_loss_pct : (currentNetData?.loss ?? null);
+  const tp = d ? d.measured_throughput_mbps : (Number.isFinite(currentThroughput) && currentThroughput > 0 ? currentThroughput : null);
+
+  const defaultStages = [
+    { name: 'Local link', description: 'Adapter and gateway reachability', status: 'ready', detail: '' },
+    { name: 'Network stability', description: 'Latency spread, jitter and packet loss buffer', status: 'ready', detail: '' },
+    { name: 'Internet path', description: 'Reachability to configured game endpoints', status: 'ready', detail: '' },
+    { name: 'Throughput', description: 'Link capacity verification', status: 'ready', detail: '' }
+  ];
+
+  const stages = (d && Array.isArray(d.stages) && d.stages.length) ? d.stages : defaultStages;
+  const bloatText = d
+    ? (Number.isFinite(d.bufferbloat_delta_ms) ? `${d.bufferbloat_delta_ms.toFixed(1)} ms delta` : 'Unavailable')
+    : 'Not measured';
 
   return `
     <div class="page-intro">
       <div>
         <div class="eyebrow">MEASUREMENT LAB</div>
         <h1>Diagnostics</h1>
-        <p>Test connection quality and compare results before and after changes.</p>
+        <p>Test real connection quality across ${esc(state.network || 'active adapters')} and inspect each stage.</p>
       </div>
       <div class="page-intro-actions">
         <button class="btn btn-primary" data-action="run-diagnostics">▶ RUN DIAGNOSTICS</button>
@@ -22,23 +48,23 @@ export function render(state) {
     <div class="page-grid four">
       <div class="stat-tile">
         <div class="stat-label">LATENCY</div>
-        <div class="stat-value" style="color:#ff686e">${d ? d.latency : currentNetData.latency} <small style="font-size:12px">ms</small></div>
-        <div class="stat-foot">${d ? 'Latest test run' : 'Current sample'}</div>
+        <div class="stat-value" style="color:#ff686e">${Number.isFinite(lat) ? `${lat} <small style="font-size:12px">ms</small>` : '—'}</div>
+        <div class="stat-foot">${d ? `Latest run (${esc(d.adapter)})` : 'Live telemetry'}</div>
       </div>
       <div class="stat-tile">
         <div class="stat-label">JITTER</div>
-        <div class="stat-value">${d ? d.jitter : currentNetData.jitter} <small style="font-size:12px">ms</small></div>
-        <div class="stat-foot">Lower is generally better</div>
+        <div class="stat-value">${Number.isFinite(jit) ? `${jit} <small style="font-size:12px">ms</small>` : '—'}</div>
+        <div class="stat-foot">Latency variance</div>
       </div>
       <div class="stat-tile">
         <div class="stat-label">PACKET LOSS</div>
-        <div class="stat-value">${d ? d.loss : currentNetData.loss}<small style="font-size:12px">%</small></div>
-        <div class="stat-foot">Loss percentage</div>
+        <div class="stat-value">${Number.isFinite(loss) ? `${loss}<small style="font-size:12px">%</small>` : '—'}</div>
+        <div class="stat-foot">Measured loss percentage</div>
       </div>
       <div class="stat-tile">
         <div class="stat-label">THROUGHPUT</div>
-        <div class="stat-value">${d ? d.throughput : currentThroughput} <small style="font-size:12px">Mbps</small></div>
-        <div class="stat-foot">Nominal link speed</div>
+        <div class="stat-value">${Number.isFinite(tp) && tp > 0 ? `${tp} <small style="font-size:12px">Mbps</small>` : '—'}</div>
+        <div class="stat-foot">Measured / link capacity</div>
       </div>
     </div>
 
@@ -47,44 +73,40 @@ export function render(state) {
         <div class="panel-header">
           <div>
             <h2>Diagnostic checks</h2>
-            <div class="panel-sub">4-stage telemetry verification pipeline</div>
+            <div class="panel-sub">4-stage backend verification pipeline</div>
           </div>
         </div>
-        ${[
-          ['Local link', 'Adapter and gateway reachability'],
-          ['Network stability', 'Latency spread, jitter and packet loss buffer'],
-          ['Internet path', 'Reachability to configured game endpoints'],
-          ['Throughput', 'Nominal bandwidth capacity verification']
-        ].map((x, i) => `
+        ${stages.map((stage, i) => `
           <div class="device-row">
-            <div class="device-icon">${['⌁', '∿', '⇄', '↕'][i]}</div>
+            <div class="device-icon">${['⌁', '∿', '⇄', '↕'][i % 4]}</div>
             <div class="row-main">
-              <div class="row-title">${x[0]}</div>
-              <div class="row-sub">${x[1]}</div>
+              <div class="row-title">${esc(stage.name)}</div>
+              <div class="row-sub">${esc(stage.detail || stage.description)}</div>
             </div>
-            <span class="pill ${d ? 'good' : ''}">${d ? 'PASSED' : 'READY'}</span>
+            <span class="pill ${stagePillClass(stage.status)}">${esc(String(stage.status || 'READY').toUpperCase())}</span>
           </div>
         `).join('')}
-        <div class="page-footnote">Probes measure ICMP / unprivileged UDP socket echo response times.</div>
+        <div class="page-footnote">Probes execute real UDP socket echo / gateway reachability checks in the Rust backend.</div>
       </section>
 
       <section class="page-panel">
         <div class="panel-header">
           <div>
-            <h2>Likely bottleneck</h2>
-            <div class="panel-sub">Heuristics and bottleneck analysis</div>
+            <h2>Diagnostic summary</h2>
+            <div class="panel-sub">Measured bottleneck analysis</div>
           </div>
         </div>
         <div class="status-banner" style="margin-top:14px">
-          <div class="status-icon">${d ? '✓' : '?'}</div>
+          <div class="status-icon">${d ? '⌁' : '?'}</div>
           <div>
-            <strong>${d ? 'No obvious issue detected' : 'Run a diagnostic to begin'}</strong>
-            <span>${d ? 'The measured connection is stable. Route Optimizer recommendations applied.' : 'Click RUN DIAGNOSTICS to run the telemetry test suite.'}</span>
+            <strong>${d ? esc(d.interface_status) : 'Run diagnostics to begin'}</strong>
+            <span>${d ? esc(d.bottleneck_summary) : 'Click RUN DIAGNOSTICS to execute the 4-stage telemetry test suite.'}</span>
           </div>
         </div>
         <hr class="page-divider">
-        <div class="metric-line"><span>Interface status</span><strong>${d ? 'Optimal' : 'Awaiting check'}</strong></div>
-        <div class="metric-line"><span>Buffer bloat</span><strong>${d ? 'Low (< 5ms delta)' : 'Unknown'}</strong></div>
+        <div class="metric-line"><span>Tested adapter</span><strong>${esc(d ? d.adapter : (state.network || 'None selected'))}</strong></div>
+        <div class="metric-line"><span>Interface status</span><strong>${esc(d ? d.interface_status : 'Awaiting check')}</strong></div>
+        <div class="metric-line"><span>Buffer bloat</span><strong>${esc(bloatText)}</strong></div>
       </section>
     </div>
   `;

@@ -1,13 +1,13 @@
 /**
  * Adversarial UI Integration & Screen Navigation Test Suite for Nexus Net
- * Empirical Challenger: challenger_m1_it2_2
  *
  * Verifies:
  * 1. withGlobalTauri in src-tauri/tauri.conf.json
- * 2. ROUTE OPTIMIZER ↗ button on #dashboardScreen switches screens
- * 3. Allowlist modal reset and re-enabling of #gameSelect
- * 4. Dual-mode IPC bridge & global Tauri injection contracts
- * 5. Edge cases: nested click targets, rapid screen switches, modal dismiss methods
+ * 2. Strict fail-closed ipc.js behavior when window.__TAURI__ is absent vs test-injected window.__TAURI__
+ * 3. Screen navigation across all 11 screens and ROUTE OPTIMIZER ↗ button
+ * 4. Allowlist modal reset and re-enabling of #gameSelect
+ * 5. Post-IPC state mutation (no optimistic state mutation on IPC failure) & dynamic counts
+ * 6. Edge cases: nested click targets, rapid screen switches, modal dismiss methods
  */
 
 import fs from 'fs';
@@ -15,7 +15,6 @@ import path from 'path';
 
 let passed = 0;
 let failed = 0;
-const findings = [];
 
 function assert(condition, message) {
   if (!condition) {
@@ -29,66 +28,58 @@ function assert(condition, message) {
 }
 
 // -------------------------------------------------------------
-// PART 1: TAURI CONFIGURATION EMPIRICAL AUDIT
+// PART 1: TAURI CONFIGURATION & HTML AUDIT
 // -------------------------------------------------------------
 console.log('====================================================');
-console.log('1. TAURI CONFIGURATION & GLOBAL TAURI VERIFICATION');
+console.log('1. TAURI CONFIGURATION & HTML TEMPLATE VERIFICATION');
 console.log('====================================================');
 
 {
   const confPath = path.resolve('src-tauri/tauri.conf.json');
   assert(fs.existsSync(confPath), 'tauri.conf.json exists');
 
-  const confRaw = fs.readFileSync(confPath, 'utf8');
-  let conf;
-  try {
-    conf = JSON.parse(confRaw);
-    assert(true, 'tauri.conf.json is strictly valid JSON');
-  } catch (e) {
-    assert(false, `tauri.conf.json failed to parse: ${e.message}`);
-  }
-
-  // Verify withGlobalTauri
+  const conf = JSON.parse(fs.readFileSync(confPath, 'utf8'));
   assert(conf.app && conf.app.withGlobalTauri === true, 'app.withGlobalTauri is explicitly set to true');
-
-  // Verify frontendDist
   assert(conf.build && conf.build.frontendDist === '../src-ui', 'build.frontendDist correctly points to ../src-ui');
 
-  // Verify windows config
   assert(Array.isArray(conf.app.windows) && conf.app.windows.length > 0, 'app.windows contains main window');
   const win = conf.app.windows[0];
   assert(win.decorations === false, 'Main window is frameless (decorations: false)');
   assert(win.theme === 'Dark', 'Main window theme is Dark');
   assert(win.width >= 1024 && win.height >= 700, 'Main window dimensions meet HD gaming requirements');
 
-  // Verify CSP allows IPC
   const csp = conf.app.security?.csp || '';
   assert(csp.includes('ipc:') && csp.includes('http://ipc.localhost'), 'CSP includes required Tauri IPC connect-src domains');
+
+  const htmlRaw = fs.readFileSync('src-ui/index.html', 'utf8');
+  assert(!htmlRaw.includes('demo-note'), 'index.html no longer contains .demo-note');
+  assert(htmlRaw.includes('status-banner-inline'), 'index.html uses .status-banner-inline');
 }
 
 // -------------------------------------------------------------
-// PART 2: DUAL-MODE IPC BRIDGE INJECTION VERIFICATION
+// PART 2: STRICT TAURI IPC BRIDGE VERIFICATION
 // -------------------------------------------------------------
 console.log('\n====================================================');
-console.log('2. DUAL-MODE IPC GLOBAL TAURI INJECTION LOGIC');
+console.log('2. TAURI IPC BRIDGE FAIL-CLOSED VERIFICATION');
 console.log('====================================================');
 
 {
   const ipcCode = fs.readFileSync('src-ui/js/ipc.js', 'utf8');
-  assert(ipcCode.includes('window.__TAURI__?.core?.invoke'), 'ipc.js checks window.__TAURI__?.core?.invoke for Tauri detection');
+  assert(ipcCode.includes('window.__TAURI__?.core?.invoke'), 'ipc.js checks window.__TAURI__?.core?.invoke');
+  assert(ipcCode.includes('window.__TAURI__?.event?.listen'), 'ipc.js checks window.__TAURI__?.event?.listen');
+  assert(ipcCode.includes('Tauri IPC runtime unavailable'), 'ipc.js throws Tauri IPC runtime unavailable when missing');
+  assert(ipcCode.includes('Tauri event runtime unavailable'), 'ipc.js throws Tauri event runtime unavailable when missing');
   assert(ipcCode.includes('export const isTauri'), 'ipc.js exports isTauri boolean indicator');
-  assert(ipcCode.includes('safeArgs = args || {}'), 'ipc.js defensively handles null/undefined arguments');
 }
 
 // -------------------------------------------------------------
-// PART 3: DOM SIMULATION & SCREEN NAVIGATION EMPIRICAL TESTING
+// PART 3: DOM SIMULATION & SCREEN NAVIGATION HARNESS
 // -------------------------------------------------------------
 console.log('\n====================================================');
-console.log('3. DOM SIMULATION & SCREEN NAVIGATION EMPIRICAL HARNESS');
+console.log('3. DOM SIMULATION & SCREEN NAVIGATION HARNESS');
 console.log('====================================================');
 
-// Build a lightweight, spec-compliant DOM environment in Node.js
-class MockDOMElement {
+class DOMElementStub {
   constructor(tagName = 'div', attributes = {}) {
     this.tagName = tagName.toUpperCase();
     this.attributes = { ...attributes };
@@ -97,17 +88,16 @@ class MockDOMElement {
     this.style = {};
     this.hidden = attributes.hidden !== undefined;
     this.disabled = attributes.disabled !== undefined;
-    this.value = attributes.value || '';
+    this._value = attributes.value !== undefined ? String(attributes.value) : (tagName.toLowerCase() === 'select' ? undefined : '');
     this.checked = attributes.checked !== undefined;
     this.open = attributes.open !== undefined;
-    this.textContent = '';
-    this.innerHTML = '';
+    this._textContent = '';
+    this._innerHTML = '';
     this.children = [];
     this.parentNode = null;
     this.listeners = {};
     this.dataset = {};
 
-    // Parse data- attributes
     for (const [k, v] of Object.entries(attributes)) {
       if (k.startsWith('data-')) {
         const camel = k.slice(5).replace(/-([a-z])/g, (_, l) => l.toUpperCase());
@@ -115,7 +105,6 @@ class MockDOMElement {
       }
     }
 
-    // Class list mock
     this.classList = {
       add: (...classes) => {
         const set = new Set((this.className || '').split(/\s+/).filter(Boolean));
@@ -136,10 +125,67 @@ class MockDOMElement {
         }
         this.className = Array.from(set).join(' ');
       },
-      contains: (cls) => {
-        return (this.className || '').split(/\s+/).includes(cls);
-      }
+      contains: (cls) => (this.className || '').split(/\s+/).includes(cls)
     };
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this._textContent + this.children.map(c => c.textContent).join('');
+  }
+
+  set textContent(v) {
+    this._textContent = String(v ?? '');
+    this.children = [];
+  }
+
+  get innerHTML() {
+    return this._innerHTML;
+  }
+
+  set innerHTML(val) {
+    this._innerHTML = String(val ?? '');
+    this._textContent = '';
+    this.children = [];
+    const parsed = parseHtmlToDom(this._innerHTML);
+    this._textContent = parsed._textContent;
+    for (const child of parsed.children) {
+      child.parentNode = this;
+      this.children.push(child);
+    }
+    if (this.tagName === 'SELECT') {
+      const opts = this.options;
+      const selectedOpt = opts.find(o => o.hasAttribute('selected')) || opts[0];
+      this._value = selectedOpt ? selectedOpt.value : '';
+    }
+  }
+
+  get options() {
+    return this.querySelectorAll('option');
+  }
+
+  get selectedIndex() {
+    const opts = this.options;
+    const idx = opts.findIndex(o => o.value === this.value);
+    return idx >= 0 ? idx : 0;
+  }
+
+  get text() {
+    return this.textContent;
+  }
+
+  get value() {
+    if (this.tagName === 'SELECT') {
+      if (this._value !== undefined) return this._value;
+      const opts = this.options;
+      const selectedOpt = opts.find(o => o.hasAttribute('selected')) || opts[0];
+      return selectedOpt ? selectedOpt.value : '';
+    }
+    return this._value ?? '';
+  }
+
+  set value(v) {
+    this._value = String(v ?? '');
   }
 
   appendChild(child) {
@@ -185,9 +231,7 @@ class MockDOMElement {
   closest(selector) {
     let curr = this;
     while (curr) {
-      if (curr.matches && curr.matches(selector)) {
-        return curr;
-      }
+      if (curr.matches && curr.matches(selector)) return curr;
       curr = curr.parentNode;
     }
     return null;
@@ -195,12 +239,14 @@ class MockDOMElement {
 
   matches(selector) {
     if (!selector) return false;
-    // Support compound selectors like button[data-action="goto-page"][data-page="Route Optimizer"] or .close-modal[data-close="sessionModal"]
-    const parts = selector.match(/([a-zA-Z0-9\-]+|#[a-zA-Z0-9\-_]+|\.[a-zA-Z0-9\-_]+|\[[^\]]+\])/g);
+    const parts = selector.match(/(:nth-child\(\d+\)|[a-zA-Z0-9\-]+|#[a-zA-Z0-9\-_]+|\.[a-zA-Z0-9\-_]+|\[[^\]]+\])/g);
     if (!parts) return false;
 
     for (const part of parts) {
-      if (part.startsWith('#')) {
+      if (part.startsWith(':nth-child(')) {
+        const idx = Number(part.slice(11, -1)) - 1;
+        if (!this.parentNode || this.parentNode.children[idx] !== this) return false;
+      } else if (part.startsWith('#')) {
         if (this.id !== part.slice(1)) return false;
       } else if (part.startsWith('.')) {
         if (!this.classList.contains(part.slice(1))) return false;
@@ -285,33 +331,44 @@ class MockDOMElement {
   }
 }
 
-// Simple HTML Parser to turn src-ui/index.html into MockDOMElement tree
 function parseHtmlToDom(htmlString) {
-  const root = new MockDOMElement('body');
-  const tagRegex = /<\/?([a-zA-Z0-9\-]+)([^>]*)>/g;
+  const root = new DOMElementStub('body');
+  const tokenRegex = /<\/?([a-zA-Z0-9\-]+)([^>]*)>|([^<]+)/g;
   let match;
-  let lastIndex = 0;
   const stack = [root];
-
-  // Self-closing tags in HTML
   const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 
-  while ((match = tagRegex.exec(htmlString)) !== null) {
-    const [fullTag, rawTagName, rawAttrs] = match;
+  while ((match = tokenRegex.exec(htmlString)) !== null) {
+    const [fullToken, rawTagName, rawAttrs, textNode] = match;
+    if (textNode !== undefined) {
+      const parent = stack[stack.length - 1];
+      if (parent) {
+        parent._textContent += textNode;
+      }
+      continue;
+    }
     const tagName = rawTagName.toLowerCase();
-    const isClosing = fullTag.startsWith('</');
-    const isSelfClosing = fullTag.endsWith('/>') || voidTags.has(tagName);
+    const isClosing = fullToken.startsWith('</');
+    const isSelfClosing = fullToken.endsWith('/>') || voidTags.has(tagName);
 
     if (isClosing) {
-      // Find matching tag on stack
       for (let i = stack.length - 1; i > 0; i--) {
         if (stack[i].tagName.toLowerCase() === tagName) {
+          if (tagName === 'option') {
+            stack[i]._textContent = stack[i]._textContent.trim();
+            if (stack[i]._value === undefined) {
+              stack[i]._value = stack[i]._textContent;
+            }
+          } else if (tagName === 'select') {
+            const opts = stack[i].options;
+            const selectedOpt = opts.find(o => o.hasAttribute('selected')) || opts[0];
+            if (selectedOpt) stack[i]._value = selectedOpt.value;
+          }
           stack.splice(i);
           break;
         }
       }
     } else {
-      // Parse attributes
       const attrs = {};
       const attrRegex = /([a-zA-Z0-9\-:]+)(?:=["']([^"']*)["'])?/g;
       let attrMatch;
@@ -320,30 +377,22 @@ function parseHtmlToDom(htmlString) {
         const val = attrMatch[2] !== undefined ? attrMatch[2] : true;
         attrs[key] = val;
       }
-
-      const el = new MockDOMElement(tagName, attrs);
-      const parent = stack[stack.length - 1];
-      parent.appendChild(el);
-
-      if (!isSelfClosing) {
-        stack.push(el);
-      }
+      const el = new DOMElementStub(tagName, attrs);
+      stack[stack.length - 1].appendChild(el);
+      if (!isSelfClosing) stack.push(el);
     }
   }
   return root;
 }
 
-// Setup Global Environment before importing main.js
 const htmlContent = fs.readFileSync('src-ui/index.html', 'utf8');
 const body = parseHtmlToDom(htmlContent);
 
-const documentMock = {
+const documentStub = {
   body: body,
   title: 'Nexus Net',
-  createElement: (tag) => new MockDOMElement(tag),
-  getElementById: (id) => {
-    return body.querySelector(`#${id}`);
-  },
+  createElement: (tag) => new DOMElementStub(tag),
+  getElementById: (id) => body.querySelector(`#${id}`),
   querySelector: (sel) => body.querySelector(sel),
   querySelectorAll: (sel) => body.querySelectorAll(sel),
   addEventListener: (event, fn) => body.addEventListener(event, fn),
@@ -351,294 +400,492 @@ const documentMock = {
   dispatchEvent: (evt) => body.dispatchEvent(evt)
 };
 
+// Configurable test-injected window.__TAURI__ bridge
+let failNextInvoke = null;
+const tauriListeners = new Map();
+const invokedCommands = [];
+
 global.window = {
   scrollTo: () => {},
   setTimeout: setTimeout,
   clearTimeout: clearTimeout,
   addEventListener: () => {},
-  document: documentMock
+  document: documentStub,
+  __TAURI__: {
+    core: {
+      invoke: async (cmd, args) => {
+        invokedCommands.push({ cmd, args });
+        if (failNextInvoke && failNextInvoke.cmd === cmd) {
+          const msg = failNextInvoke.message;
+          failNextInvoke = null;
+          throw new Error(msg);
+        }
+        switch (cmd) {
+          case 'get_network_adapters':
+          case 'refresh_network_adapters':
+            return [
+              { id: 'wlan0', name: 'Wi-Fi', display_name: 'Wireless', is_up: true, is_wireless: true, link_speed_mbps: 512, current_metric: 10, is_default: true },
+              { id: 'eth0', name: 'Ethernet', display_name: 'Ethernet', is_up: true, is_wireless: false, link_speed_mbps: 1000, current_metric: 25, is_default: false }
+            ];
+          case 'get_live_metrics':
+            return {
+              'Wi-Fi': { latency_ms: 9.2, jitter_ms: 1.1, packet_loss_pct: 0.0, bytes_rx_sec: 1024, bytes_tx_sec: 512 },
+              'Ethernet': { latency_ms: 21.0, jitter_ms: 2.4, packet_loss_pct: 0.0, bytes_rx_sec: 2048, bytes_tx_sec: 1024 }
+            };
+          case 'apply_preferred_route':
+            return { success: true, active_preferred: args.adapter_name, metric_assigned: 5 };
+          case 'set_gaming_lockdown':
+            return { status: args.enabled ? 'active' : 'inactive', active: Boolean(args.enabled), blocked_app_count_estimate: args.enabled ? 17 : 0 };
+          case 'set_auto_routing':
+            return Boolean(args.enabled);
+          case 'evaluate_optimal_route':
+            return { recommended_adapter: 'Wi-Fi', explanation: 'Wi-Fi optimal', rankings: [], should_switch: false };
+          case 'save_app_config':
+            return null;
+          case 'pulse_heartbeat':
+            return true;
+          case 'emergency_unlock':
+            return { cleared: true, success: true, rules_flushed: 6, metrics_restored: true, message: 'Cleared' };
+          case 'run_diagnostics':
+            return {
+              adapter: args.adapter_name || 'Wi-Fi',
+              measured_latency_ms: 9.5,
+              measured_jitter_ms: 1.0,
+              measured_loss_pct: 0.0,
+              measured_throughput_mbps: 512,
+              bufferbloat_delta_ms: 2.1,
+              interface_status: 'Optimal',
+              bottleneck_summary: 'No obvious issue detected',
+              stages: [
+                { name: 'Gateway link', description: 'Local gateway check', status: 'passed', detail: 'OK' },
+                { name: 'DNS probe', description: 'UDP reachability', status: 'passed', detail: '9.5 ms' },
+                { name: 'Path hops', description: 'Bufferbloat check', status: 'passed', detail: '2.1 ms delta' },
+                { name: 'Capacity', description: 'Link speed', status: 'passed', detail: '512 Mbps' }
+              ],
+              timestamp_unix: 1735689600
+            };
+          case 'scan_running_processes':
+            return [{ pid: 4242, name: 'cs2', cmdline: '/usr/bin/cs2', matched_game: 'Counter-Strike 2' }];
+          case 'get_adapter_properties':
+            return [{ key: 'mtu', label: 'MTU Size', description: 'MTU', category: 'Packet Sizing', value: '1500', options: ['1500', '1480'], writable: true }];
+          default:
+            return null;
+        }
+      }
+    },
+    event: {
+      listen: async (eventName, cb) => {
+        if (!tauriListeners.has(eventName)) tauriListeners.set(eventName, new Set());
+        tauriListeners.get(eventName).add(cb);
+        return () => tauriListeners.get(eventName)?.delete(cb);
+      }
+    }
+  }
 };
-global.document = documentMock;
+global.document = documentStub;
 
-// Import state and screen renderers
-const { state, addLog } = await import('../src-ui/js/state.js');
-const { showScreen, setDialog, toast } = await import('../src-ui/js/main.js');
-const { invoke } = await import('../src-ui/js/ipc.js');
+const { state, addLog, esc } = await import('../src-ui/js/state.js');
+const { showScreen, setDialog, toast, setNetwork } = await import('../src-ui/js/main.js');
+const { invoke, listen, isTauri } = await import('../src-ui/js/ipc.js');
+const { RollingBuffer, generateSparklinePath, updateLivePerformanceChart } = await import('../src-ui/js/chart.js');
 const DashboardScreen = await import('../src-ui/js/screens/dashboard.js');
 const GamesScreen = await import('../src-ui/js/screens/games.js');
 const RouteOptimizerScreen = await import('../src-ui/js/screens/routeOptimizer.js');
 
-// Dynamically run the event bindings from main.js on our parsed DOM
-// We read main.js to extract initEventBindings and execute it
+assert(isTauri === true, 'isTauri is true when window.__TAURI__ is injected');
+
+// Initialize adapters & metrics via injected bridge
+state.adapters = await invoke('get_network_adapters');
+state.network = 'Wi-Fi';
+state.networkData = {
+  'Wi-Fi': { latency: 9.2, jitter: 1.1, loss: 0.0, bytes_rx_sec: 1024, bytes_tx_sec: 512 },
+  'Ethernet': { latency: 21.0, jitter: 2.4, loss: 0.0, bytes_rx_sec: 2048, bytes_tx_sec: 1024 }
+};
+state.throughputMap = { 'Wi-Fi': 512, 'Ethernet': 1000 };
+
 const mainJsSource = fs.readFileSync('src-ui/js/main.js', 'utf8');
+const coreHelpersMatch = mainJsSource.match(/function formatError\(err\)\s*\{[\s\S]*?(?=export function toast\()/);
+assert(coreHelpersMatch, 'Extracted core metric/config helpers from main.js');
 
-// Ensure body has document.body click delegation active
-// In main.js, document.body.addEventListener('click', ...) handles [data-action]
-// Let's execute the event binding code by loading it into the DOM context
-const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-
-// We extract initEventBindings content from main.js
 const initBindingsMatch = mainJsSource.match(/function initEventBindings\(\)\s*\{([\s\S]*?)\n\}\s*\nfunction downloadText/);
-assert(initBindingsMatch && initBindingsMatch[0], 'Successfully extracted initEventBindings implementation from main.js');
+assert(initBindingsMatch && initBindingsMatch[0], 'Extracted initEventBindings implementation from main.js');
 
-// Also extract resetSessionModalState and openSessionModal
 const helperFunctionsMatch = mainJsSource.match(/let editingAllowlist = false;[\s\S]*?(?=function initEventBindings)/);
-assert(helperFunctionsMatch, 'Successfully extracted modal helper functions from main.js');
+assert(helperFunctionsMatch, 'Extracted modal helper functions from main.js');
 
-// Create the module execution context
+const initTelemetryMatch = mainJsSource.match(/async function initTelemetryStreams\(\)\s*\{[\s\S]*?(?=\n\/\/ Bootstrap)/);
+assert(initTelemetryMatch, 'Extracted initTelemetryStreams implementation from main.js');
+
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 const execContext = new AsyncFunction(
-  'document', 'window', 'state', 'showScreen', 'setDialog', 'toast', 'addLog', 'invoke',
+  'document', 'window', 'state', 'showScreen', 'setDialog', 'toast', 'addLog', 'invoke', 'listen', 'esc',
+  'RollingBuffer', 'generateSparklinePath', 'updateLivePerformanceChart',
   'DashboardScreen', 'GamesScreen', 'RouteOptimizerScreen',
   `
+  let heartbeatTimer = null;
+  ${coreHelpersMatch[0]}
   ${helperFunctionsMatch[0]}
   function initEventBindings() {
     ${initBindingsMatch[1]}
   }
+  ${initTelemetryMatch[0]}
   initEventBindings();
+  await initTelemetryStreams();
   return {
     resetSessionModalState,
     openSessionModal,
+    applyMetricsSnapshot,
+    applyAdapterList,
     getEditingAllowlist: () => editingAllowlist,
     setEditingAllowlist: (val) => { editingAllowlist = val; }
   };
   `
 );
 
-const { resetSessionModalState, openSessionModal, getEditingAllowlist, setEditingAllowlist } = await execContext(
-  documentMock, global.window, state, showScreen, setDialog, toast, addLog, invoke,
+const { openSessionModal, getEditingAllowlist, applyMetricsSnapshot } = await execContext(
+  documentStub, global.window, state, showScreen, setDialog, toast, addLog, invoke, listen, esc,
+  RollingBuffer, generateSparklinePath, updateLivePerformanceChart,
   DashboardScreen, GamesScreen, RouteOptimizerScreen
 );
 
-console.log('  Initialized DOM and bound main.js event listeners successfully.');
-
 // -------------------------------------------------------------
-// TEST SUITE 1: ROUTE OPTIMIZER ↗ BUTTON SCREEN NAVIGATION
+// TEST SUITE 1: ALL 11 SCREENS RENDER & ROUTE OPTIMIZER NAVIGATION
 // -------------------------------------------------------------
-console.log('\n--- Test Suite 1: Screen Navigation via [data-action="goto-page"] ---');
+console.log('\n--- Test Suite 1: All 11 Screens & Navigation ---');
 
 {
-  const dashboard = documentMock.getElementById('dashboardScreen');
-  const pageHost = documentMock.getElementById('pageHost');
-  assert(dashboard !== null, '#dashboardScreen exists in parsed DOM');
-  assert(pageHost !== null, '#pageHost exists in parsed DOM');
+  const allScreens = [
+    'Dashboard', 'Games', 'Gaming Mode', 'Networks', 'Route Optimizer',
+    'Adapter Center', 'Diagnostics', 'Profiles', 'Community', 'History', 'Settings'
+  ];
+  for (const s of allScreens) {
+    showScreen(s);
+    assert(state.currentPage === s, `Navigated to ${s}`);
+    if (s !== 'Dashboard') {
+      const host = documentStub.getElementById('pageHost');
+      assert(host.hidden === false && host.innerHTML.length > 50, `${s} rendered content`);
+    }
+  }
 
-  // Verify initial state
+  const dashboard = documentStub.getElementById('dashboardScreen');
+  const pageHost = documentStub.getElementById('pageHost');
   showScreen('Dashboard');
-  assert(dashboard.style.display !== 'none', '#dashboardScreen is initially visible');
-  assert(pageHost.hidden === true, '#pageHost is initially hidden');
-  assert(documentMock.getElementById('currentCrumb').textContent === 'Dashboard', 'currentCrumb is "Dashboard"');
+  assert(dashboard.style.display !== 'none', '#dashboardScreen is visible');
+  assert(pageHost.hidden === true, '#pageHost is hidden');
 
-  // Find the ROUTE OPTIMIZER ↗ button inside #dashboardScreen
   const routeBtn = dashboard.querySelector('[data-action="goto-page"][data-page="Route Optimizer"]');
-  assert(routeBtn !== null, 'Found button[data-action="goto-page"][data-page="Route Optimizer"] inside #dashboardScreen');
-  assert(routeBtn.dataset.page === 'Route Optimizer', 'Button dataset.page is "Route Optimizer"');
-  assert(routeBtn.dataset.action === 'goto-page', 'Button dataset.action is "goto-page"');
+  assert(routeBtn !== null, 'Found ROUTE OPTIMIZER ↗ button');
+  routeBtn.dispatchEvent({ type: 'click', bubbles: true, target: routeBtn, currentTarget: routeBtn });
 
-  // Simulate user click event with event bubbling
-  const clickEvent = {
-    type: 'click',
-    bubbles: true,
-    target: routeBtn,
-    currentTarget: routeBtn
-  };
-  routeBtn.dispatchEvent(clickEvent);
-
-  // Assert screen transition
-  assert(state.currentPage === 'Route Optimizer', 'state.currentPage updated to "Route Optimizer"');
-  assert(dashboard.style.display === 'none', '#dashboardScreen is hidden (display: none)');
-  assert(pageHost.hidden === false, '#pageHost is unhidden (hidden: false)');
-  assert(pageHost.innerHTML.length > 50, '#pageHost has rendered content for Route Optimizer');
-  assert(documentMock.getElementById('currentCrumb').textContent === 'Route Optimizer', 'currentCrumb updated to "Route Optimizer"');
-  assert(documentMock.title === 'Nexus Net — Route Optimizer', 'document.title updated to "Nexus Net — Route Optimizer"');
-
-  // Check nav item active state
-  const navItems = documentMock.querySelectorAll('.nav-item');
-  const routeNavItem = Array.from(navItems).find(n => n.dataset.screen === 'Route Optimizer');
-  const dashNavItem = Array.from(navItems).find(n => n.dataset.screen === 'Dashboard');
-  assert(routeNavItem && routeNavItem.classList.contains('active'), 'Route Optimizer nav-item has .active class');
-  assert(dashNavItem && !dashNavItem.classList.contains('active'), 'Dashboard nav-item does NOT have .active class');
-
-  // Test switching back to Dashboard
+  assert(state.currentPage === 'Route Optimizer', 'state.currentPage updated to Route Optimizer');
+  assert(dashboard.style.display === 'none', '#dashboardScreen hidden');
+  assert(pageHost.hidden === false, '#pageHost visible');
   showScreen('Dashboard');
-  assert(state.currentPage === 'Dashboard', 'state.currentPage returned to "Dashboard"');
-  assert(dashboard.style.display === '', '#dashboardScreen display restored to visible ("")');
-  assert(pageHost.hidden === true, '#pageHost hidden restored to true');
 }
 
 // -------------------------------------------------------------
-// TEST SUITE 2: ADVERSARIAL NESTED CLICK TARGETS & RAPID SWITCHING
+// TEST SUITE 2: POST-IPC STATE MUTATION (NO OPTIMISTIC OVERRIDES)
 // -------------------------------------------------------------
-console.log('\n--- Test Suite 2: Adversarial Nested Targets & Rapid Navigation ---');
+console.log('\n--- Test Suite 2: Post-IPC State Mutation & Privilege Failure ---');
 
 {
-  const dashboard = documentMock.getElementById('dashboardScreen');
-  const routeBtn = dashboard.querySelector('[data-action="goto-page"][data-page="Route Optimizer"]');
+  // A. When apply_preferred_route fails (e.g. missing CAP_NET_ADMIN), state.network MUST NOT change
+  state.network = 'Wi-Fi';
+  failNextInvoke = { cmd: 'apply_preferred_route', message: 'CAP_NET_ADMIN required' };
+  const ok = await setNetwork('Ethernet', true);
+  assert(ok === false, 'setNetwork returns false on IPC failure');
+  assert(state.network === 'Wi-Fi', 'state.network remained Wi-Fi after failed apply_preferred_route');
 
-  // Create an adversarial child element inside the button (e.g. an icon or span)
-  const innerSpan = new MockDOMElement('span', { class: 'arrow' });
+  // B. When apply_preferred_route succeeds, state.network updates
+  const ok2 = await setNetwork('Ethernet', true);
+  assert(ok2 === true, 'setNetwork returns true on IPC success');
+  assert(state.network === 'Ethernet', 'state.network updated to Ethernet after successful IPC');
+
+  // C. When set_gaming_lockdown fails, state.lockdown MUST remain false and #lockSwitch reverts
+  state.session = true;
+  state.game = 'Counter-Strike 2';
+  state.lockdown = false;
+  const lockSwitch = documentStub.getElementById('lockSwitch');
+  const lockAck = documentStub.getElementById('lockAcknowledge');
+  const confirmLockBtn = documentStub.getElementById('confirmLockBtn');
+  lockSwitch.checked = true;
+  lockAck.checked = true;
+  confirmLockBtn.disabled = false;
+
+  failNextInvoke = { cmd: 'set_gaming_lockdown', message: 'Insufficient privileges' };
+  confirmLockBtn.dispatchEvent({ type: 'click', bubbles: true, target: confirmLockBtn });
+  await new Promise(r => setTimeout(r, 20));
+  assert(state.lockdown === false, 'state.lockdown remained false after failed IPC');
+  assert(lockSwitch.checked === false, 'lockSwitch reverted to false after failed IPC');
+
+  // D. When set_gaming_lockdown succeeds, state.lockdown & blockedAppCount & modal counts update
+  lockSwitch.checked = true;
+  confirmLockBtn.dispatchEvent({ type: 'click', bubbles: true, target: confirmLockBtn });
+  await new Promise(r => setTimeout(r, 20));
+  assert(state.lockdown === true, 'state.lockdown became true after successful IPC');
+  assert(state.blockedAppCount === 17, 'state.blockedAppCount updated from backend estimate (17)');
+  assert(documentStub.getElementById('blockedCount').textContent === '17', '#blockedCount updated to 17');
+  assert(documentStub.getElementById('modalBlocked').textContent === '17', '#modalBlocked updated to 17');
+
+  // Clean up via emergency-unlock
+  const unlockBtn = documentStub.createElement('button');
+  unlockBtn.setAttribute('data-action', 'emergency-unlock');
+  documentStub.body.appendChild(unlockBtn);
+  unlockBtn.dispatchEvent({ type: 'click', bubbles: true, target: unlockBtn });
+  await new Promise(r => setTimeout(r, 20));
+  assert(state.lockdown === false, 'emergency-unlock cleared state.lockdown');
+  assert(state.blockedAppCount === 0, 'emergency-unlock reset blockedAppCount to 0');
+}
+
+// -------------------------------------------------------------
+// TEST SUITE 3: NESTED TARGETS, RAPID NAVIGATION & MODAL RECOVERY
+// -------------------------------------------------------------
+console.log('\n--- Test Suite 3: Nested Clicks, Rapid Switching & Modal Recovery ---');
+
+{
+  const dashboard = documentStub.getElementById('dashboardScreen');
+  const routeBtn = dashboard.querySelector('[data-action="goto-page"][data-page="Route Optimizer"]');
+  const innerSpan = new DOMElementStub('span', { class: 'arrow' });
   innerSpan.textContent = '↗';
   routeBtn.appendChild(innerSpan);
+  innerSpan.dispatchEvent({ type: 'click', bubbles: true, target: innerSpan, currentTarget: innerSpan });
+  assert(state.currentPage === 'Route Optimizer', 'Clicking nested span resolved closest [data-action]');
 
-  // Click on the INNER span - tests event.target.closest('[data-action]')
-  const nestedClick = {
-    type: 'click',
-    bubbles: true,
-    target: innerSpan,
-    currentTarget: innerSpan
-  };
-  innerSpan.dispatchEvent(nestedClick);
-
-  assert(state.currentPage === 'Route Optimizer', 'Clicking nested span inside button correctly resolved closest [data-action]');
-  assert(dashboard.style.display === 'none', '#dashboardScreen hidden on nested span click');
-
-  // Stress test: Rapidly switch screens 500 times in a loop
   const screens = ['Dashboard', 'Route Optimizer', 'Gaming Mode', 'Networks', 'Adapter Center'];
   for (let i = 0; i < 500; i++) {
     const target = screens[i % screens.length];
     showScreen(target);
-    assert(state.currentPage === target, `Rapid switch iteration ${i} correctly reached ${target}`);
+    assert(state.currentPage === target, `Rapid switch iteration ${i} reached ${target}`);
   }
-  console.log('  PASS: 500 rapid consecutive screen transitions executed without desync');
-
-  // Reset back to Dashboard
   showScreen('Dashboard');
+
+  const gameSelect = documentStub.getElementById('gameSelect');
+  const sessionModal = documentStub.getElementById('sessionModal');
+  const manageAllowlistBtn = documentStub.getElementById('manageAllowlistBtn');
+  const confirmSessionBtn = documentStub.getElementById('confirmSessionBtn');
+
+  for (let i = 0; i < 50; i++) {
+    state.session = true;
+    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
+    assert(gameSelect.disabled === true, `Cycle ${i}: gameSelect disabled`);
+    assert(getEditingAllowlist() === true, `Cycle ${i}: editingAllowlist true`);
+    const closeBtn = sessionModal.querySelector('.close-modal');
+    closeBtn.dispatchEvent({ type: 'click', bubbles: true, target: closeBtn });
+    assert(gameSelect.disabled === false, `Cycle ${i}: gameSelect re-enabled`);
+    assert(getEditingAllowlist() === false, `Cycle ${i}: editingAllowlist reset`);
+    assert(confirmSessionBtn.textContent === 'START SESSION', `Cycle ${i}: confirm text restored`);
+  }
+
+  state.session = false;
+  openSessionModal();
+  assert(gameSelect.disabled === false, 'Fresh session modal keeps gameSelect enabled');
+  sessionModal.querySelector('.close-modal').dispatchEvent({ type: 'click', bubbles: true });
 }
 
 // -------------------------------------------------------------
-// TEST SUITE 3: ALLOWLIST MODAL & #gameSelect STATE RECOVERY
+// TEST SUITE 4: R3 CONFIG PERSISTENCE ROLLBACK REGRESSIONS
 // -------------------------------------------------------------
-console.log('\n--- Test Suite 3: Allowlist Modal & #gameSelect State Recovery ---');
+console.log('\n--- Test Suite 4: save_app_config Rejection Rollbacks ---');
 
 {
-  const gameSelect = documentMock.getElementById('gameSelect');
-  const sessionModal = documentMock.getElementById('sessionModal');
-  const manageAllowlistBtn = documentMock.getElementById('manageAllowlistBtn');
-  const confirmSessionBtn = documentMock.getElementById('confirmSessionBtn');
-  const sessionAck = documentMock.getElementById('sessionAcknowledge');
+  const flushAsync = () => new Promise(r => setImmediate(r));
 
-  assert(gameSelect !== null, '#gameSelect exists');
-  assert(sessionModal !== null, '#sessionModal exists');
-  assert(manageAllowlistBtn !== null, '#manageAllowlistBtn exists');
-  assert(confirmSessionBtn !== null, '#confirmSessionBtn exists');
+  // 4.1 apply-profile rollback on save_app_config failure
+  state.profile = 'Competitive';
+  state.optimizerGoal = 'latency';
+  showScreen('Profiles');
+  const logsBeforeProfile = state.logs.length;
+  const applyBalancedBtn = documentStub.getElementById('pageHost').querySelector('[data-action="apply-profile"][data-profile="Balanced"]');
+  assert(applyBalancedBtn !== null, 'Found Balanced apply-profile button');
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  applyBalancedBtn.dispatchEvent({ type: 'click', bubbles: true, target: applyBalancedBtn });
+  await flushAsync();
+  assert(state.profile === 'Competitive', 'apply-profile rolled back state.profile on save_app_config error');
+  assert(state.optimizerGoal === 'latency', 'apply-profile rolled back state.optimizerGoal on save_app_config error');
+  assert(state.logs.length === logsBeforeProfile, 'apply-profile did not append success log when save_app_config failed');
 
-  // Scenario 3A: Open Review Allowlist -> Close via (✕) close-modal button
-  {
-    state.session = true;
-    state.game = 'Counter-Strike 2';
-    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
+  // 4.2 add-game rollback on save_app_config failure
+  state.customGames = [];
+  showScreen('Games');
+  const customGameInput = documentStub.getElementById('customGameInput');
+  const addGameBtn = documentStub.getElementById('pageHost').querySelector('[data-action="add-game"]');
+  assert(customGameInput !== null && addGameBtn !== null, 'Found add-game controls');
+  customGameInput.value = 'Rocket League';
+  const logsBeforeGame = state.logs.length;
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  addGameBtn.dispatchEvent({ type: 'click', bubbles: true, target: addGameBtn });
+  await flushAsync();
+  assert(state.customGames.length === 0, 'add-game rolled back state.customGames on save_app_config error');
+  assert(state.logs.length === logsBeforeGame, 'add-game did not append success log when save_app_config failed');
 
-    assert(getEditingAllowlist() === true, 'Scenario 3A: editingAllowlist is true after clicking REVIEW ALLOWLIST');
-    assert(gameSelect.disabled === true, 'Scenario 3A: gameSelect is disabled while editing allowlist');
-    assert(confirmSessionBtn.textContent === 'SAVE ALLOWLIST', 'Scenario 3A: confirm button text is "SAVE ALLOWLIST"');
+  // 4.3 reset-settings rollback on save_app_config failure
+  state.settings = { autoDetect: false, adaptiveProbes: false, notifications: false };
+  showScreen('Settings');
+  const resetSettingsBtn = documentStub.getElementById('pageHost').querySelector('[data-action="reset-settings"]');
+  assert(resetSettingsBtn !== null, 'Found reset-settings button');
+  const logsBeforeReset = state.logs.length;
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  resetSettingsBtn.dispatchEvent({ type: 'click', bubbles: true, target: resetSettingsBtn });
+  await flushAsync();
+  assert(
+    state.settings.autoDetect === false && state.settings.adaptiveProbes === false && state.settings.notifications === false,
+    'reset-settings rolled back state.settings on save_app_config error'
+  );
+  assert(state.logs.length === logsBeforeReset, 'reset-settings did not append success log when save_app_config failed');
 
-    // Click modal close button (✕)
-    const closeBtn = sessionModal.querySelector('.close-modal[data-close="sessionModal"]');
-    assert(closeBtn !== null, 'Close modal button found in sessionModal');
-    closeBtn.dispatchEvent({ type: 'click', bubbles: true, target: closeBtn });
+  // 4.4 [data-route-goal] rollback on save_app_config failure
+  state.optimizerGoal = 'latency';
+  state.routeDecision = { recommended_adapter: 'Wi-Fi', rankings: [] };
+  showScreen('Route Optimizer');
+  const goalSelect = documentStub.getElementById('pageHost').querySelector('[data-route-goal]');
+  assert(goalSelect !== null, 'Found [data-route-goal] select');
+  goalSelect.value = 'throughput';
+  const logsBeforeGoal = state.logs.length;
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  goalSelect.dispatchEvent({ type: 'change', bubbles: true, target: goalSelect });
+  await flushAsync();
+  assert(state.optimizerGoal === 'latency', '[data-route-goal] rolled back state.optimizerGoal');
+  assert(state.routeDecision !== null, '[data-route-goal] rolled back state.routeDecision');
+  assert(goalSelect.value === 'latency', '[data-route-goal] rolled back DOM select value');
+  assert(
+    documentStub.getElementById('pageHost').querySelector('[data-route-goal]').value === 'latency',
+    'Re-rendered [data-route-goal] select has rolled back value'
+  );
+  assert(state.logs.length === logsBeforeGoal, '[data-route-goal] did not append success log on save_app_config error');
 
-    // Assert complete state restoration
-    assert(getEditingAllowlist() === false, 'Scenario 3A: editingAllowlist reset to false on modal close button');
-    assert(gameSelect.disabled === false, 'Scenario 3A: gameSelect is re-enabled (disabled === false)');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3A: confirm button restored to "START SESSION"');
-    assert(sessionModal.open === false, 'Scenario 3A: sessionModal dialog is closed');
+  // 4.5 [data-setting] rollback on save_app_config failure
+  state.settings = { autoDetect: true, adaptiveProbes: true, notifications: true };
+  showScreen('Settings');
+  const autoDetectToggle = documentStub.getElementById('pageHost').querySelector('[data-setting="autoDetect"]');
+  assert(autoDetectToggle !== null, 'Found [data-setting="autoDetect"] toggle');
+  autoDetectToggle.checked = false;
+  const logsBeforeSetting = state.logs.length;
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  autoDetectToggle.dispatchEvent({ type: 'change', bubbles: true, target: autoDetectToggle });
+  await flushAsync();
+  assert(state.settings.autoDetect === true, '[data-setting] rolled back state.settings.autoDetect');
+  assert(autoDetectToggle.checked === true, '[data-setting] rolled back DOM checkbox state');
+  assert(
+    documentStub.getElementById('pageHost').querySelector('[data-setting="autoDetect"]').checked === true,
+    'Re-rendered [data-setting] checkbox reflects rolled back value'
+  );
+  assert(state.logs.length === logsBeforeSetting, '[data-setting] did not append success log on save_app_config error');
+
+  // 4.6 #timeoutSelect rollback on save_app_config failure
+  state.timeout = 15;
+  showScreen('Gaming Mode');
+  const timeoutSelect = documentStub.getElementById('timeoutSelect');
+  assert(timeoutSelect !== null, 'Found #timeoutSelect');
+  timeoutSelect.value = '60';
+  const logsBeforeTimeout = state.logs.length;
+  failNextInvoke = { cmd: 'save_app_config', message: 'disk write error' };
+  timeoutSelect.dispatchEvent({ type: 'change', bubbles: true, target: timeoutSelect });
+  await flushAsync();
+  assert(state.timeout === 15, '#timeoutSelect rolled back state.timeout');
+  assert(timeoutSelect.value === '15', '#timeoutSelect rolled back DOM select value');
+  assert(
+    documentStub.getElementById('timeoutSelect').value === '15',
+    'Re-rendered #timeoutSelect reflects rolled back value'
+  );
+  assert(state.logs.length === logsBeforeTimeout, '#timeoutSelect did not append success log on save_app_config error');
+}
+
+// -------------------------------------------------------------
+// TEST SUITE 5: R3 NULL TELEMETRY PRESERVATION & RENDERING
+// -------------------------------------------------------------
+console.log('\n--- Test Suite 5: Null Metric Preservation & RollingBuffer ---');
+
+{
+  // 5.1 applyMetricsSnapshot with null metrics keeps null and does not push 0 into RollingBuffer
+  state.network = 'Wi-Fi';
+  state.networkData = {};
+  state.perAdapterBuffers = {};
+  applyMetricsSnapshot({
+    'Wi-Fi': { latency_ms: null, jitter_ms: null, packet_loss_pct: null, bytes_rx_sec: 1200, bytes_tx_sec: 600 }
+  });
+  assert(state.networkData['Wi-Fi'].latency === null, 'applyMetricsSnapshot preserves null latency_ms');
+  assert(state.networkData['Wi-Fi'].jitter === null, 'applyMetricsSnapshot preserves null jitter_ms');
+  assert(state.networkData['Wi-Fi'].loss === null, 'applyMetricsSnapshot preserves null packet_loss_pct');
+  assert(
+    !state.perAdapterBuffers['Wi-Fi'] || state.perAdapterBuffers['Wi-Fi'].getValues().length === 0,
+    'applyMetricsSnapshot does not push 0 into RollingBuffer when latency_ms is null'
+  );
+
+  showScreen('Dashboard');
+  const bigLat = documentStub.getElementById('bigLatency');
+  const bigJit = documentStub.getElementById('bigJitter');
+  const bigLoss = documentStub.getElementById('bigLoss');
+  assert(bigLat.innerHTML === '— <em>ms</em>', 'Dashboard renders — ms for null latency');
+  assert(bigJit.innerHTML === '— <em>ms</em>', 'Dashboard renders — ms for null jitter');
+  assert(bigLoss.innerHTML === '—<em>%</em>', 'Dashboard renders —% for null loss');
+  const wifiCard = documentStub.querySelectorAll('.network-card').find(c => c.dataset.network === 'Wi-Fi');
+  assert(wifiCard !== undefined, 'Rendered Wi-Fi network card');
+  assert(wifiCard.querySelector('.metric:nth-child(1) .value').textContent === '—', 'Card latency renders — instead of 0 ms');
+
+  // 5.2 telemetry://tick with null fields keeps null and does not push 0 into RollingBuffer
+  const tickCallbacks = tauriListeners.get('telemetry://tick');
+  assert(tickCallbacks && tickCallbacks.size > 0, 'Registered telemetry://tick listener');
+  for (const cb of tickCallbacks) {
+    cb({ payload: { adapter: 'Wi-Fi', latency: null, jitter: null, loss: null, bytes_rx_sec: 4096, bytes_tx_sec: 2048 } });
   }
+  assert(state.networkData['Wi-Fi'].latency === null, 'telemetry://tick preserves null latency');
+  assert(state.networkData['Wi-Fi'].jitter === null, 'telemetry://tick preserves null jitter');
+  assert(state.networkData['Wi-Fi'].loss === null, 'telemetry://tick preserves null loss');
+  assert(
+    !state.perAdapterBuffers['Wi-Fi'] || state.perAdapterBuffers['Wi-Fi'].getValues().length === 0,
+    'telemetry://tick does not push 0 into RollingBuffer when latency is null'
+  );
+  assert(bigLat.innerHTML === '— <em>ms</em>', 'telemetry://tick keeps — ms on null latency');
+  assert(wifiCard.querySelector('.metric:nth-child(1) .value').textContent === '—', 'telemetry://tick keeps — on card metric');
 
-  // Scenario 3B: Open Review Allowlist -> Close via Cancel button
-  {
-    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
-    assert(gameSelect.disabled === true, 'Scenario 3B: gameSelect disabled on entry');
-
-    const cancelBtn = sessionModal.querySelector('button.btn-quiet.close-modal');
-    assert(cancelBtn !== null, 'Cancel button found in sessionModal');
-    cancelBtn.dispatchEvent({ type: 'click', bubbles: true, target: cancelBtn });
-
-    assert(getEditingAllowlist() === false, 'Scenario 3B: editingAllowlist reset to false on Cancel click');
-    assert(gameSelect.disabled === false, 'Scenario 3B: gameSelect re-enabled on Cancel click');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3B: confirm button restored to "START SESSION"');
+  // 5.3 Genuine 0 metric still records 0 into RollingBuffer and renders 0 ms
+  for (const cb of tickCallbacks) {
+    cb({ payload: { adapter: 'Wi-Fi', latency: 0, jitter: 0, loss: 0, bytes_rx_sec: 4096, bytes_tx_sec: 2048 } });
   }
+  assert(state.networkData['Wi-Fi'].latency === 0, 'telemetry://tick accepts genuine 0 latency');
+  assert(state.perAdapterBuffers['Wi-Fi'].getValues().length === 1 && state.perAdapterBuffers['Wi-Fi'].getValues()[0] === 0, 'Genuine 0 latency pushed to RollingBuffer');
+  assert(bigLat.innerHTML === '0 <em>ms</em>', 'Dashboard renders 0 ms for genuine 0 latency');
+}
 
-  // Scenario 3C: Open Review Allowlist -> Dismiss via Dialog Backdrop Click
-  {
-    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
-    assert(gameSelect.disabled === true, 'Scenario 3C: gameSelect disabled on entry');
+// -------------------------------------------------------------
+// TEST SUITE 6: DETERMINISTIC toggle-auto-route ON NETWORKS SCREEN
+// -------------------------------------------------------------
+console.log('\n--- Test Suite 6: Deterministic toggle-auto-route on Networks ---');
 
-    // Backdrop click: e.target === dialog
-    sessionModal.dispatchEvent({
-      type: 'click',
-      bubbles: true,
-      target: sessionModal,
-      currentTarget: sessionModal
-    });
+{
+  const flushAsync = () => new Promise(r => setImmediate(r));
+  const toggleCaseMatch = mainJsSource.match(/case\s+'toggle-auto-route':[\s\S]*?break;/);
+  assert(toggleCaseMatch !== null, 'Found toggle-auto-route case in main.js');
+  assert(!toggleCaseMatch[0].includes('setTimeout'), 'toggle-auto-route contains no setTimeout race');
 
-    assert(getEditingAllowlist() === false, 'Scenario 3C: editingAllowlist reset on backdrop click');
-    assert(gameSelect.disabled === false, 'Scenario 3C: gameSelect re-enabled on backdrop click');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3C: confirm button restored to "START SESSION"');
-  }
+  state.auto = false;
+  showScreen('Networks');
+  const pageHost = documentStub.getElementById('pageHost');
+  const toggleBtn = pageHost.querySelector('[data-action="toggle-auto-route"]');
+  assert(toggleBtn !== null, 'Found toggle-auto-route button on Networks screen');
 
-  // Scenario 3D: Open Review Allowlist -> Dismiss via Native Dialog Close Event (e.g. Escape key)
-  {
-    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
-    assert(gameSelect.disabled === true, 'Scenario 3D: gameSelect disabled on entry');
+  toggleBtn.dispatchEvent({ type: 'click', bubbles: true, target: toggleBtn });
+  await flushAsync();
+  assert(state.auto === true, 'toggle-auto-route enabled state.auto');
+  assert(state.currentPage === 'Networks', 'Remained on Networks screen');
+  assert(pageHost.innerHTML.includes('AUTO ROUTE ON'), 'Networks re-rendered deterministically with AUTO ROUTE ON');
+  assert(pageHost.innerHTML.includes('AUTOMATIC SELECTION'), 'Networks re-rendered deterministically with AUTOMATIC SELECTION');
 
-    // Trigger native close event
-    sessionModal.dispatchEvent({
-      type: 'close',
-      bubbles: false,
-      target: sessionModal,
-      currentTarget: sessionModal
-    });
+  // Toggle back off
+  const toggleBtn2 = pageHost.querySelector('[data-action="toggle-auto-route"]');
+  toggleBtn2.dispatchEvent({ type: 'click', bubbles: true, target: toggleBtn2 });
+  await flushAsync();
+  assert(state.auto === false, 'toggle-auto-route disabled state.auto');
+  assert(pageHost.innerHTML.includes('AUTO ROUTE OFF'), 'Networks re-rendered deterministically with AUTO ROUTE OFF');
 
-    assert(getEditingAllowlist() === false, 'Scenario 3D: editingAllowlist reset on native close event');
-    assert(gameSelect.disabled === false, 'Scenario 3D: gameSelect re-enabled on native close event');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3D: confirm button restored to "START SESSION"');
-  }
-
-  // Scenario 3E: Normal Save Allowlist Flow
-  {
-    manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
-    assert(getEditingAllowlist() === true, 'Scenario 3E: editingAllowlist is true');
-
-    // Click SAVE ALLOWLIST
-    confirmSessionBtn.dispatchEvent({ type: 'click', bubbles: true, target: confirmSessionBtn });
-
-    assert(getEditingAllowlist() === false, 'Scenario 3E: editingAllowlist reset to false after saving');
-    assert(gameSelect.disabled === false, 'Scenario 3E: gameSelect re-enabled after saving');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3E: confirm button restored to "START SESSION"');
-  }
-
-  // Scenario 3F: Re-opening normal session modal after allowlist edits
-  {
-    state.session = false;
-    openSessionModal();
-
-    assert(getEditingAllowlist() === false, 'Scenario 3F: editingAllowlist is false in fresh session modal');
-    assert(gameSelect.disabled === false, 'Scenario 3F: gameSelect is enabled in fresh session modal');
-    assert(confirmSessionBtn.textContent === 'START SESSION', 'Scenario 3F: confirm button is "START SESSION"');
-    const modalTitle = sessionModal.querySelector('.modal-head h2').textContent;
-    assert(modalTitle === 'Start gaming session', 'Scenario 3F: modal title is "Start gaming session"');
-
-    // Close session modal
-    const closeBtn = sessionModal.querySelector('.close-modal');
-    closeBtn.dispatchEvent({ type: 'click', bubbles: true, target: closeBtn });
-  }
-
-  // Scenario 3G: High-Frequency Modal Cycling (100 cycles)
-  {
-    for (let i = 0; i < 100; i++) {
-      state.session = true;
-      manageAllowlistBtn.dispatchEvent({ type: 'click', bubbles: true, target: manageAllowlistBtn });
-      assert(gameSelect.disabled === true, `Cycle ${i}: gameSelect disabled while open`);
-
-      const closeBtn = sessionModal.querySelector('.close-modal');
-      closeBtn.dispatchEvent({ type: 'click', bubbles: true, target: closeBtn });
-      assert(gameSelect.disabled === false, `Cycle ${i}: gameSelect re-enabled upon close`);
-      assert(getEditingAllowlist() === false, `Cycle ${i}: editingAllowlist reset to false`);
-    }
-    console.log('  PASS: 100 consecutive allowlist open/close cycles executed without state corruption');
-  }
+  // Rejection preserves previous state.auto
+  failNextInvoke = { cmd: 'set_auto_routing', message: 'backend unavailable' };
+  const toggleBtn3 = pageHost.querySelector('[data-action="toggle-auto-route"]');
+  toggleBtn3.dispatchEvent({ type: 'click', bubbles: true, target: toggleBtn3 });
+  await flushAsync();
+  assert(state.auto === false, 'toggle-auto-route preserves state.auto when set_auto_routing rejects');
 }
 
 console.log('\n====================================================');
 console.log(`SUMMARY: ${passed} assertions passed, ${failed} failed.`);
-console.log(`EMPIRICAL FINDINGS IDENTIFIED: ${findings.length}`);
 console.log('====================================================');

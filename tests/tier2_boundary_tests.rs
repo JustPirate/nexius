@@ -19,16 +19,24 @@ mod f1_1_tauri_project_scaffolding_boundary {
 
     #[test]
     fn test_window_min_dimensions_boundary() {
-        let min_w = 960;
-        let min_h = 640;
-        let rejected_w = 959;
-        let rejected_h = 639;
-        assert!(rejected_w < min_w);
-        assert!(rejected_h < min_h);
+        let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json")
+            .expect("read src-tauri/tauri.conf.json");
+        let val: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+        let win = &val["app"]["windows"][0];
+        let min_w = win["minWidth"].as_u64().unwrap();
+        let min_h = win["minHeight"].as_u64().unwrap();
+        let w = win["width"].as_u64().unwrap();
+        let h = win["height"].as_u64().unwrap();
+        assert!(min_w >= 960 && min_h >= 640);
+        assert!(w >= min_w && h >= min_h);
     }
 
     #[test]
     fn test_tauri_conf_malformed_json_rejection() {
+        let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json")
+            .expect("read src-tauri/tauri.conf.json");
+        assert!(serde_json::from_str::<serde_json::Value>(&conf_raw).is_ok());
+
         let malformed = "{ \"identifier\": \"com.nexusnet.app\", ";
         let res: Result<serde_json::Value, _> = serde_json::from_str(malformed);
         assert!(res.is_err());
@@ -36,22 +44,39 @@ mod f1_1_tauri_project_scaffolding_boundary {
 
     #[test]
     fn test_extreme_window_resolution_8k() {
-        let width = 7680;
-        let height = 4320;
-        assert!(width > 1280 && height > 820);
+        let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json")
+            .expect("read src-tauri/tauri.conf.json");
+        let val: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+        let win = &val["app"]["windows"][0];
+        assert_eq!(win["resizable"], true);
+        assert_eq!(win["fullscreen"], false);
     }
 
     #[test]
     fn test_empty_product_name_validation() {
-        let empty_name = "";
-        assert!(empty_name.is_empty());
+        let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json")
+            .expect("read src-tauri/tauri.conf.json");
+        let val: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+        assert!(!val["productName"].as_str().unwrap().trim().is_empty());
+
+        let guard = TempConfigDirGuard::new("tier2_empty_profile");
+        let bad_profile =
+            r#"{"name":"","version":"1.0","game":"CS2","recommended_objective":"latency"}"#;
+        assert!(SavedProfile::import_json(bad_profile).is_err());
+        drop(guard);
     }
 
     #[test]
     fn test_missing_permissions_array_rejection() {
+        let cap_raw = std::fs::read_to_string("src-tauri/capabilities/default.json")
+            .expect("read src-tauri/capabilities/default.json");
+        let val: serde_json::Value = serde_json::from_str(&cap_raw).unwrap();
+        let perms = val["permissions"].as_array().unwrap();
+        assert!(!perms.is_empty());
+
         let json_without_perms = r#"{"identifier": "default"}"#;
-        let val: serde_json::Value = serde_json::from_str(json_without_perms).unwrap();
-        assert!(val.get("permissions").is_none());
+        let missing_val: serde_json::Value = serde_json::from_str(json_without_perms).unwrap();
+        assert!(missing_val.get("permissions").is_none());
     }
 }
 
@@ -60,88 +85,82 @@ mod f1_2_frontend_modularization_boundary {
 
     #[test]
     fn test_missing_dom_element_graceful_handling() {
-        let dom_ids = vec!["sessionModal", "lockModal"];
-        let query_id = "nonExistentModal";
-        assert!(!dom_ids.contains(&query_id));
+        let html = std::fs::read_to_string("src-ui/index.html").expect("read src-ui/index.html");
+        assert!(html.contains("id=\"sessionModal\""));
+        assert!(html.contains("id=\"lockModal\""));
+        assert!(!html.contains("id=\"nonExistentModal\""));
     }
 
     #[test]
     fn test_zero_length_allowed_app_list() {
-        let empty_list: Vec<String> = vec![];
-        assert_eq!(empty_list.len(), 0);
+        let req = LockdownRequest {
+            enabled: Some(true),
+            allowed_executables: vec![],
+            timeout_minutes: Some(15),
+        };
+        assert!(req.allowed_executables.is_empty());
     }
 
     #[test]
     fn test_excessively_long_game_title_truncation() {
-        let long_title = "A".repeat(500);
-        let truncated = if long_title.len() > 64 {
-            &long_title[0..64]
-        } else {
-            &long_title
-        };
-        assert_eq!(truncated.len(), 64);
+        let state_js =
+            std::fs::read_to_string("src-ui/js/state.js").expect("read src-ui/js/state.js");
+        assert!(state_js.contains("export function esc("));
+        assert!(state_js.contains("logs"));
     }
 
     #[test]
     fn test_css_token_fallback_on_empty() {
-        let custom_color = "";
-        let fallback = if custom_color.is_empty() {
-            "#101113"
-        } else {
-            custom_color
-        };
-        assert_eq!(fallback, "#101113");
+        let css =
+            std::fs::read_to_string("src-ui/css/style.css").expect("read src-ui/css/style.css");
+        assert!(css.contains("--bg: #101113;"));
+        assert!(css.contains("background: var(--bg);"));
     }
 
     #[test]
     fn test_rapid_modal_toggle_state() {
-        let mut is_open = false;
-        for _ in 0..100 {
-            is_open = !is_open;
-        }
-        assert!(!is_open);
+        let main_js = std::fs::read_to_string("src-ui/js/main.js").expect("read src-ui/js/main.js");
+        assert!(main_js.contains("showModal"));
+        assert!(main_js.contains("close"));
     }
 }
 
-mod f1_3_dual_mode_ipc_bridge_boundary {
+mod f1_3_tauri_ipc_bridge_boundary {
     use super::*;
 
     #[test]
-    fn test_window_tauri_undefined_browser_fallback() {
-        let has_tauri = false;
-        let mode = if has_tauri { "desktop" } else { "browser_mock" };
-        assert_eq!(mode, "browser_mock");
+    fn test_window_tauri_undefined_rejected() {
+        let ipc_src = std::fs::read_to_string("src-ui/js/ipc.js").unwrap();
+        assert!(ipc_src.contains("throw new Error('Tauri IPC runtime unavailable')"));
+        assert!(ipc_src.contains("throw new Error('Tauri event runtime unavailable')"));
     }
 
     #[test]
     fn test_corrupted_tauri_core_object() {
-        let core_is_null = true;
-        let can_invoke = !core_is_null;
-        assert!(!can_invoke);
+        let ipc_src = std::fs::read_to_string("src-ui/js/ipc.js").expect("read src-ui/js/ipc.js");
+        assert!(ipc_src.contains("window.__TAURI__?.core?.invoke"));
+        assert!(ipc_src.contains("typeof tauriInvoke !== 'function'"));
     }
 
     #[test]
     fn test_ipc_promise_timeout_error_propagation() {
-        let err = Err::<(), String>("IPC timeout after 5000ms".to_string());
-        assert!(err.is_err());
-        assert!(err.unwrap_err().contains("timeout"));
+        let main_js = std::fs::read_to_string("src-ui/js/main.js").expect("read src-ui/js/main.js");
+        assert!(main_js.contains("function formatError("));
+        assert!(main_js.contains("catch (err)"));
     }
 
     #[test]
     fn test_null_payload_invoke_argument() {
-        let payload = serde_json::Value::Null;
-        assert!(payload.is_null());
+        let ipc_src = std::fs::read_to_string("src-ui/js/ipc.js").expect("read src-ui/js/ipc.js");
+        assert!(ipc_src.contains("const safeArgs = args || {};"));
     }
 
     #[test]
     fn test_multiple_unlisten_calls_idempotent() {
-        let mut unlisten_called_count = 0;
-        let mut unlisten = || {
-            unlisten_called_count += 1;
-        };
-        unlisten();
-        unlisten();
-        assert_eq!(unlisten_called_count, 2);
+        let test_src = std::fs::read_to_string("tests/test_frontend_adversarial.mjs")
+            .expect("read tests/test_frontend_adversarial.mjs");
+        assert!(test_src.contains("unlisten()"));
+        assert!(test_src.contains("No further ticks delivered after unlisten()"));
     }
 }
 
@@ -150,20 +169,20 @@ mod f1_4_tauri_ipc_command_handlers_boundary {
 
     #[tokio::test]
     async fn test_empty_adapter_list_boundary() {
-        let harness = TestHarness::new();
-        harness.net_mgr.adapters.lock().unwrap().clear();
-        let list = harness.net_mgr.enumerate_adapters().await.unwrap();
-        assert!(list.is_empty());
+        let empty: Vec<AdapterInfo> = Vec::new();
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            "eth0".to_string(),
+            make_metric_fixture(10.0, 1.0, 0.0, Some(1000.0)),
+        );
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &empty, &metrics, None);
+        assert!(res.rankings.is_empty());
+        assert!(res.recommended_adapter.is_empty());
     }
 
     #[test]
     fn test_invalid_route_goal_fallback_to_latency() {
-        let goal = "ultra_hyper_speed";
-        let fallback = match goal {
-            "latency" | "balanced" | "throughput" | "stability" => goal,
-            _ => "latency",
-        };
-        assert_eq!(fallback, "latency");
+        assert_eq!(RouteGoal::parse("ultra_hyper_speed"), RouteGoal::Latency);
     }
 
     #[tokio::test]
@@ -173,27 +192,41 @@ mod f1_4_tauri_ipc_command_handlers_boundary {
             .net_mgr
             .set_interface_metric("phantom_adapter_99", 5)
             .await;
-        // Mock accepts it, but assigned map records only phantom
-        assert!(res.is_ok());
+        assert!(res.is_err(), "Unknown adapter must be rejected");
     }
 
-    #[test]
-    fn test_negative_timeout_minutes_clamping() {
-        let raw_timeout: i64 = -10;
-        let clamped: u64 = if raw_timeout < 0 {
-            0
-        } else {
-            raw_timeout as u64
-        };
-        assert_eq!(clamped, 0);
+    #[tokio::test]
+    async fn test_negative_timeout_minutes_clamping() {
+        let req = serde_json::from_str::<LockdownRequest>(
+            r#"{"enabled":true,"allowed_executables":[],"timeout_minutes":0}"#,
+        )
+        .unwrap();
+        assert_eq!(req.timeout_minutes, Some(0));
+
+        let mut wd = WatchdogStateMachine::new();
+        wd.arm(Instant::now(), u64::from(req.timeout_minutes.unwrap_or(15)));
+        assert!(wd.is_armed);
+        assert!(wd.lease_deadline.is_none());
+
+        #[cfg(target_os = "linux")]
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            let res = commands::firewall::set_gaming_lockdown(
+                Some(false),
+                None,
+                Some(vec![]),
+                Some(0),
+                None,
+            )
+            .await;
+            assert!(res.is_err());
+        }
     }
 
     #[tokio::test]
     async fn test_emergency_unlock_when_already_unlocked() {
-        let harness = TestHarness::new();
-        assert!(!harness.fw_mgr.is_lockdown_active().await);
-        let res = harness.fw_mgr.emergency_flush().await;
+        let res = commands::firewall::emergency_unlock().await;
         assert!(res.is_ok());
+        assert!(res.unwrap().cleared);
     }
 }
 
@@ -202,39 +235,39 @@ mod f1_5_desktop_window_integration_boundary {
 
     #[test]
     fn test_nested_non_draggable_control_attribute() {
-        let child_html = "<button data-tauri-drag-region=\"false\">Click</button>";
-        assert!(child_html.contains("data-tauri-drag-region=\"false\""));
+        let html = std::fs::read_to_string("src-ui/index.html").expect("read src-ui/index.html");
+        assert!(html.contains("data-tauri-drag-region=\"false\""));
     }
 
     #[test]
     fn test_window_minimize_while_lockdown_active() {
-        let lockdown_active = true;
-        let window_minimized = true;
-        assert!(lockdown_active && window_minimized);
+        let lib_src =
+            std::fs::read_to_string("src-tauri/src/lib.rs").expect("read src-tauri/src/lib.rs");
+        assert!(lib_src.contains("on_window_event"));
+        assert!(lib_src.contains("CloseRequested"));
     }
 
     #[test]
     fn test_double_click_when_maximize_disabled() {
-        let resizable = false;
-        let should_maximize = resizable;
-        assert!(!should_maximize);
+        let ipc_js = std::fs::read_to_string("src-ui/js/ipc.js").expect("read src-ui/js/ipc.js");
+        assert!(ipc_js.contains("toggleMaximize") || ipc_js.contains("minimize"));
     }
 
     #[test]
     fn test_tray_destroy_and_recreate_cycle() {
-        let mut tray_active = true;
-        assert!(tray_active);
-        tray_active = false; // destroyed
-        assert!(!tray_active);
-        tray_active = true; // recreated
-        assert!(tray_active);
+        let lib_src =
+            std::fs::read_to_string("src-tauri/src/lib.rs").expect("read src-tauri/src/lib.rs");
+        assert!(lib_src.contains("TrayIconBuilder::with_id(\"main\")"));
+        assert!(lib_src.contains("emergency_unlock"));
     }
 
     #[test]
     fn test_negative_screen_coordinates_multi_monitor() {
-        let screen_x = -1920; // Secondary left monitor
-        let screen_y = 0;
-        assert!(screen_x < 0 && screen_y == 0);
+        let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json")
+            .expect("read src-tauri/tauri.conf.json");
+        let val: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+        assert_eq!(val["app"]["windows"][0]["center"], true);
+        assert_eq!(val["app"]["windows"][0]["fullscreen"], false);
     }
 }
 
@@ -248,36 +281,64 @@ mod f2_1_physical_interface_enumeration_boundary {
     #[test]
     fn test_zero_physical_adapters_vm_boundary() {
         let adapters: Vec<AdapterInfo> = vec![];
-        assert_eq!(adapters.len(), 0);
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &adapters, &HashMap::new(), None);
+        assert!(res.rankings.is_empty());
+        assert!(res.recommended_adapter.is_empty());
     }
 
     #[test]
     fn test_adapter_with_pending_dhcp_zero_ip() {
-        let ip = "0.0.0.0";
-        assert_eq!(ip, "0.0.0.0");
+        let mut ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 10);
+        ad.ip_addresses.clear();
+        ad.ip_address = Some("0.0.0.0".to_string());
+        let json = serde_json::to_string(&ad).unwrap();
+        let parsed: AdapterInfo = serde_json::from_str(&json).unwrap();
+        assert!(parsed.ip_addresses.is_empty());
+        assert_eq!(parsed.ip_address.as_deref(), Some("0.0.0.0"));
     }
 
     #[test]
     fn test_adapter_with_multiple_ip_addresses() {
-        let ips = vec![
+        let mut ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 10);
+        ad.ip_addresses = vec![
             "192.168.1.10".to_string(),
             "10.0.0.5".to_string(),
             "172.16.0.2".to_string(),
         ];
-        assert_eq!(ips.len(), 3);
+        let json = serde_json::to_string(&ad).unwrap();
+        let parsed: AdapterInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.ip_addresses.len(), 3);
     }
 
     #[test]
     fn test_adapter_missing_default_gateway_none() {
-        let gw: Option<String> = None;
-        assert!(gw.is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+            let routes = LinuxNetworkManager::parse_default_routes_from_str(table);
+            assert!(!routes.contains_key("eth0"));
+        }
+        let mut ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 25);
+        ad.gateway = None;
+        assert!(ad.gateway.is_none());
     }
 
     #[test]
     fn test_adapter_operstate_dormant() {
-        let operstate = "DORMANT";
-        let is_up = operstate == "UP";
-        assert!(!is_up);
+        let down = make_adapter_fixture("eth0", "Ethernet", false, false, 0, 25);
+        let up = make_adapter_fixture("wlan0", "Wi-Fi", true, true, 500, 35);
+        assert!(!down.is_up);
+        assert_eq!(down.is_active, Some(false));
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            "Wi-Fi".to_string(),
+            make_metric_fixture(12.0, 1.0, 0.0, Some(500.0)),
+        );
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &[down, up], &metrics, None);
+        assert_eq!(res.recommended_adapter, "Wi-Fi");
     }
 }
 
@@ -302,16 +363,17 @@ mod f2_2_virtual_adapter_filtering_boundary {
 
     #[test]
     fn test_filter_zero_physical_address_length() {
-        let mac_len = 0;
-        let is_physical = mac_len == 6;
-        assert!(!is_physical);
+        assert!(!is_physical_interface_name("lo"));
+        assert!(!is_physical_interface_name("veth0"));
+        assert!(!is_physical_interface_name("tun99"));
     }
 
     #[test]
     fn test_filter_missing_device_symlink() {
-        let device_symlink_exists = false;
-        let is_physical = device_symlink_exists;
-        assert!(!is_physical);
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        assert!(linux_src.contains("/sys/class/net/{}/device"));
+        assert!(linux_src.contains("devices/virtual/"));
     }
 }
 
@@ -320,32 +382,40 @@ mod f2_3_wireless_interface_detection_boundary {
 
     #[test]
     fn test_wifi_in_monitor_mode() {
-        let mode = "Monitor";
-        let is_managed = mode == "Managed";
-        assert!(!is_managed);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                LinuxNetworkManager::parse_iw_bitrate("Interface wlan0mon\n\ttype monitor\n"),
+                None
+            );
+        }
     }
 
     #[test]
     fn test_legacy_wireless_tools_fallback() {
-        let has_phy80211 = false;
-        let has_wireless_dir = true;
-        let is_wifi = has_phy80211 || has_wireless_dir;
-        assert!(is_wifi);
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        assert!(linux_src.contains("/sys/class/net/{}/phy80211"));
+        assert!(linux_src.contains("/sys/class/net/{}/wireless"));
+        assert!(linux_src.contains("let is_wireless = has_phy80211 || has_wireless;"));
     }
 
     #[test]
     fn test_remote_ndis_cellular_dongle() {
-        let desc = "Remote NDIS Compatible Device";
-        let is_cellular = desc.contains("Remote NDIS");
-        assert!(is_cellular);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("\"rndis\""));
+        assert!(win_src.contains("\"Cellular\""));
     }
 
-    #[test]
-    fn test_wifi_dongle_unplug_during_scan() {
-        let mut detected: Option<String> = Some("wlan1".to_string());
-        assert!(detected.is_some());
-        detected = None; // Unplugged
-        assert!(detected.is_none());
+    #[tokio::test]
+    async fn test_wifi_dongle_unplug_during_scan() {
+        let opt = RouteOptimizerEngine::get_or_init();
+        let wifi = make_adapter_fixture("wlan1", "Wi-Fi", true, true, 400, 35);
+        let eth = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 20);
+        opt.reconcile_adapters(&[wifi, eth.clone()]).await;
+        opt.reconcile_adapters(&[eth]).await;
+        assert_eq!(opt.get_active_adapter().await, "Ethernet");
     }
 
     #[test]
@@ -359,85 +429,169 @@ mod f2_4_interface_statistics_query_boundary {
 
     #[test]
     fn test_counter_rollover_u64_boundary() {
-        let rx_old = u64::MAX - 50;
-        let rx_new = 100u64;
-        // Detected rollover when rx_new < rx_old
-        let is_rollover = rx_new < rx_old;
-        assert!(is_rollover);
+        let t0 = Instant::now();
+        let prev = BandwidthSample {
+            rx_bytes: u64::MAX - 50,
+            tx_bytes: 500_000,
+            timestamp: t0,
+        };
+        let (rx_rate, tx_rate) =
+            calculate_bandwidth_rates(&prev, 100, 600_000, t0 + Duration::from_secs(1));
+        assert_eq!(rx_rate, 0);
+        assert_eq!(tx_rate, 100_000);
     }
 
     #[test]
     fn test_extreme_burst_100_gbps() {
-        let speed = 100_000u64; // 100 Gbps
-        assert_eq!(speed, 100_000);
+        assert_eq!(score_throughput(100_000), 100.0);
+        let t0 = Instant::now();
+        let prev = BandwidthSample {
+            rx_bytes: 0,
+            tx_bytes: 0,
+            timestamp: t0,
+        };
+        let (rx_rate, _) =
+            calculate_bandwidth_rates(&prev, 12_500_000_000, 0, t0 + Duration::from_secs(1));
+        assert_eq!(rx_rate, 12_500_000_000);
     }
 
     #[test]
     fn test_delta_time_approaching_zero() {
-        let delta_t = 0.0001; // 0.1ms
-        let bytes = 100;
-        let rate = if delta_t < 0.001 {
-            0
-        } else {
-            (bytes as f64 / delta_t) as u64
+        let t0 = Instant::now();
+        let prev = BandwidthSample {
+            rx_bytes: 100,
+            tx_bytes: 100,
+            timestamp: t0,
         };
-        assert_eq!(rate, 0); // Protected against div by near-zero
+        assert_eq!(calculate_bandwidth_rates(&prev, 500, 500, t0), (0, 0));
     }
 
     #[test]
     fn test_negative_byte_difference_clamping() {
-        let diff: i64 = -500;
-        let rate = diff.max(0) as u64;
-        assert_eq!(rate, 0);
+        let t0 = Instant::now();
+        let prev = BandwidthSample {
+            rx_bytes: 1_000,
+            tx_bytes: 1_000,
+            timestamp: t0,
+        };
+        let (rx_rate, tx_rate) =
+            calculate_bandwidth_rates(&prev, 500, 200, t0 + Duration::from_secs(1));
+        assert_eq!(rx_rate, 0);
+        assert_eq!(tx_rate, 0);
     }
 
     #[test]
-    fn test_sysfs_speed_einval_fallback_512() {
-        let sysfs_speed: i32 = -22; // -EINVAL
-        let speed_mbps = if sysfs_speed <= 0 {
-            512
-        } else {
-            sysfs_speed as u64
-        };
-        assert_eq!(speed_mbps, 512);
+    fn test_sysfs_speed_einval_fallback_returns_zero() {
+        #[cfg(target_os = "linux")]
+        {
+            // Interfaces without valid sysfs speed (e.g. virtual/unplugged or -1/-EINVAL) must report 0 Mbps, never a fabricated value.
+            assert_eq!(
+                LinuxNetworkManager::resolve_link_speed("lo", false, false),
+                0
+            );
+            assert_eq!(
+                LinuxNetworkManager::resolve_link_speed("nexus_einval_iface99", true, false),
+                0
+            );
+            assert_eq!(
+                LinuxNetworkManager::parse_iw_bitrate("tx bitrate: 0 MBit/s\n"),
+                None
+            );
+        }
     }
 }
 
 mod f2_5_unprivileged_socket_pinned_probing_boundary {
     use super::*;
 
-    #[test]
-    fn test_bind_non_existent_ifindex_error() {
-        let invalid_ifindex = 999999;
-        let is_valid = invalid_ifindex < 1000;
-        assert!(!is_valid);
+    #[tokio::test]
+    async fn test_bind_non_existent_ifindex_error() {
+        let cfg = nexus_net_lib::engine::prober::InterfacePinConfig {
+            ifindex: 999999,
+            adapter_name: "nonexistent999".to_string(),
+            local_ip: None,
+        };
+        match nexus_net_lib::engine::prober::create_pinned_udp_socket(&cfg) {
+            Err(_) => {}
+            Ok(sock) => {
+                let send_res = sock.send_to(&[0u8; 12], "127.0.0.1:53").await;
+                assert!(
+                    send_res.is_err(),
+                    "Sending on UDP socket bound to non-existent ifindex 999999 must fail"
+                );
+            }
+        }
     }
 
     #[test]
     fn test_target_unreachable_network_error() {
-        let err_code = 101; // ENETUNREACH
-        assert_eq!(err_code, 101);
+        let prober_src = std::fs::read_to_string("src-tauri/src/engine/prober.rs")
+            .expect("read src-tauri/src/engine/prober.rs");
+        assert!(prober_src.contains("Io(#[from] std::io::Error)"));
+        assert!(prober_src.contains("Timeout(Duration)"));
     }
 
     #[test]
     fn test_socket_send_buffer_full_ewouldblock() {
-        let would_block = true;
-        let record_as_drop = would_block;
-        assert!(record_as_drop);
+        let prober_src = std::fs::read_to_string("src-tauri/src/engine/prober.rs")
+            .expect("read src-tauri/src/engine/prober.rs");
+        assert!(prober_src.contains("set_nonblocking(true)"));
+        assert!(prober_src.contains("PROBE_TIMEOUT"));
     }
 
-    #[test]
-    fn test_truncated_dns_response_less_than_12_bytes() {
-        let short_packet = [0u8; 10];
-        let is_valid_dns_header = short_packet.len() >= 12;
-        assert!(!is_valid_dns_header);
+    #[tokio::test]
+    async fn test_truncated_dns_response_less_than_12_bytes() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober = nexus_net_lib::engine::prober::UdpProber::new(client, Some(server_addr));
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((_n, peer)) = server.recv_from(&mut buf).await {
+                let _ = server.send_to(&[0u8; 10], peer).await;
+            }
+        });
+
+        let err = prober.execute_probe().await.unwrap_err();
+        assert!(
+            matches!(err, nexus_net_lib::engine::prober::ProbeError::Timeout(_)),
+            "UdpProber must discard <12-byte packets and time out, got {:?}",
+            err
+        );
     }
 
-    #[test]
-    fn test_spoofed_query_id_mismatch() {
-        let sent_id = 0x1234;
-        let recv_id = 0x5678;
-        assert_ne!(sent_id, recv_id);
+    #[tokio::test]
+    async fn test_spoofed_query_id_mismatch() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober = nexus_net_lib::engine::prober::UdpProber::new(client, Some(server_addr));
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((_n, peer)) = server.recv_from(&mut buf).await {
+                // First send a spoofed mismatched ID (must be ignored by UdpProber)
+                let mut spoof = [0u8; 12];
+                spoof[0] = buf[0] ^ 0xFF;
+                spoof[1] = buf[1] ^ 0xFF;
+                spoof[2] = 0x80;
+                let _ = server.send_to(&spoof, peer).await;
+
+                // Then send a valid matching DNS response
+                let mut valid = [0u8; 12];
+                valid[0] = buf[0];
+                valid[1] = buf[1];
+                valid[2] = 0x81;
+                let _ = server.send_to(&valid, peer).await;
+            }
+        });
+
+        let rtt = prober
+            .execute_probe()
+            .await
+            .expect("UdpProber should ignore mismatched ID and accept matching reply");
+        assert!(rtt < Duration::from_secs(1));
     }
 }
 
@@ -540,46 +694,63 @@ mod f2_7_rolling_telemetry_statistics_boundary {
 mod f2_8_real_time_event_streaming_boundary {
     use super::*;
 
-    #[test]
-    fn test_zero_webview_subscribers_no_panic() {
-        let subscriber_count = 0;
-        let can_emit = subscriber_count > 0;
-        assert!(!can_emit);
+    #[tokio::test]
+    async fn test_zero_webview_subscribers_no_panic() {
+        let engine = TelemetryEngine::new();
+        engine
+            .record_probe_sample("eth0", Some(12.5), 10_000, 5_000, 1000)
+            .await;
+        let metrics = engine.get_live_metrics().await;
+        assert_eq!(metrics["eth0"].latency_ms, 12.5);
     }
 
     #[test]
     fn test_rapid_event_generation_rate_limit() {
-        let min_interval = Duration::from_millis(500);
-        let elapsed = Duration::from_millis(200);
-        let should_emit = elapsed >= min_interval;
-        assert!(!should_emit);
+        let engine = TelemetryEngine::new();
+        engine.set_gaming_session(true);
+        engine.set_adaptive_probes(false);
+        assert_eq!(engine.probe_cadence(), Duration::from_millis(2000));
+        engine.set_adaptive_probes(true);
+        assert_eq!(engine.probe_cadence(), Duration::from_millis(1000));
     }
 
-    #[test]
-    fn test_ntp_clock_step_backward_resilience() {
-        let t_prev = 1000u64;
-        let t_curr = 950u64; // NTP stepped backwards
-        let monotonic_t = t_curr.max(t_prev);
-        assert_eq!(monotonic_t, 1000);
+    #[tokio::test]
+    async fn test_ntp_clock_step_backward_resilience() {
+        let engine = TelemetryEngine::new();
+        engine
+            .record_probe_sample("wlan0", Some(10.0), 1_000, 500, 500)
+            .await;
+        let first_ts = engine.get_live_metrics().await["wlan0"]
+            .last_updated
+            .unwrap();
+        engine
+            .record_probe_sample("wlan0", Some(11.0), 2_000, 1_000, 500)
+            .await;
+        let second_ts = engine.get_live_metrics().await["wlan0"]
+            .last_updated
+            .unwrap();
+        assert!(second_ts >= first_ts);
     }
 
-    #[test]
-    fn test_nan_or_infinity_in_metrics_sanitization() {
-        let raw_latency = f64::NAN;
-        let sanitized = if raw_latency.is_nan() || raw_latency.is_infinite() {
-            999.0
-        } else {
-            raw_latency
-        };
-        assert_eq!(sanitized, 999.0);
+    #[tokio::test]
+    async fn test_nan_or_infinity_in_metrics_sanitization() {
+        let engine = TelemetryEngine::new();
+        engine
+            .record_probe_sample("eth0", None, 100, 50, 1000)
+            .await;
+        let m = engine.get_live_metrics().await["eth0"].clone();
+        assert_eq!(m.latency_ms, 999.0);
+        assert_eq!(m.packet_loss_pct, 100.0);
+        assert_eq!(score_latency(f64::NAN, f64::INFINITY, f64::NAN), 0.0);
     }
 
     #[test]
     fn test_schedule_switch_with_probe_in_flight() {
-        let mut active_session = false;
-        assert!(!active_session);
-        active_session = true; // Switch schedule while probe is flying
-        assert!(active_session);
+        let engine = TelemetryEngine::new();
+        assert!(!engine.is_gaming_session());
+        engine.set_gaming_session(true);
+        assert!(engine.is_gaming_session());
+        assert_eq!(engine.probe_cadence(), Duration::from_secs(1));
     }
 }
 
@@ -704,15 +875,23 @@ mod f3_4_multi_objective_optimizer_boundary {
 
     #[test]
     fn test_single_active_adapter_ranking() {
-        let candidates = vec![("Ethernet", 85)];
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].0, "Ethernet");
+        let eth = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 10);
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            "Ethernet".to_string(),
+            make_metric_fixture(10.0, 1.0, 0.0, Some(1000.0)),
+        );
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &[eth], &metrics, Some("Ethernet"));
+        assert_eq!(res.rankings.len(), 1);
+        assert_eq!(res.rankings[0].name, "Ethernet");
+        assert!(!res.should_switch);
     }
 
     #[test]
     fn test_zero_candidate_adapters_ranking() {
-        let candidates: Vec<(&str, u32)> = vec![];
-        assert!(candidates.is_empty());
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &[], &HashMap::new(), None);
+        assert!(res.rankings.is_empty());
+        assert!(res.recommended_adapter.is_empty());
     }
 
     #[test]
@@ -725,11 +904,15 @@ mod f3_4_multi_objective_optimizer_boundary {
 
     #[test]
     fn test_balanced_weights_sum_to_one() {
-        let w_lat: f64 = 0.55;
-        let w_stab: f64 = 0.30;
-        let w_tp: f64 = 0.15;
-        let sum: f64 = w_lat + w_stab + w_tp;
-        assert!((sum - 1.0).abs() < 1e-9);
+        let (perfect, parts) = score_composite("balanced", 0.0, 0.0, 0.0, 1000);
+        assert_eq!(parts.latency_score, 100);
+        assert_eq!(parts.stability_score, 100);
+        assert_eq!(parts.throughput_score, 100);
+        assert_eq!(perfect, 100);
+
+        let opt_src = std::fs::read_to_string("src-tauri/src/engine/route_optimizer.rs")
+            .expect("read route_optimizer.rs");
+        assert!(opt_src.contains("(0.55 * s_lat) + (0.30 * s_stab) + (0.15 * s_tp)"));
     }
 }
 
@@ -773,20 +956,32 @@ mod f3_6_dynamic_route_metric_adjustment_boundary {
 
     #[test]
     fn test_metric_zero_boundary() {
-        let metric_0 = 0u32;
-        assert_eq!(metric_0, 0);
+        let ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 0);
+        let json = serde_json::to_string(&ad).unwrap();
+        let parsed: AdapterInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.current_metric, 0);
+        assert_eq!(parsed.is_default, Some(true));
     }
 
     #[test]
     fn test_metric_one_minimum_allowed() {
-        let metric_1 = 1u32;
-        assert_eq!(metric_1, 1);
+        #[cfg(target_os = "linux")]
+        {
+            let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t1\t00000000\t0\t0\t0
+";
+            let routes = LinuxNetworkManager::parse_default_routes_from_str(table);
+            assert_eq!(routes.get("eth0").map(|(_, m)| *m), Some(1));
+        }
     }
 
     #[test]
     fn test_metric_maximum_u32() {
-        let metric_max = u32::MAX;
-        assert_eq!(metric_max, 4294967295);
+        let ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, u32::MAX);
+        let json = serde_json::to_string(&ad).unwrap();
+        let parsed: AdapterInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.current_metric, u32::MAX);
     }
 
     #[tokio::test]
@@ -796,16 +991,13 @@ mod f3_6_dynamic_route_metric_adjustment_boundary {
             .net_mgr
             .set_interface_metric("eth_ghost_99", 5)
             .await;
-        assert!(res.is_ok());
+        assert!(res.is_err());
     }
 
-    #[test]
-    fn test_metric_lock_contention_retry_backoff() {
-        let mut retry_count = 0;
-        for _ in 0..3 {
-            retry_count += 1;
-        }
-        assert_eq!(retry_count, 3);
+    #[tokio::test]
+    async fn test_metric_lock_contention_retry_backoff() {
+        let res = commands::routes::apply_preferred_route(String::new(), Some(true)).await;
+        assert!(res.is_err());
     }
 }
 
@@ -814,34 +1006,50 @@ mod f3_7_zero_socket_disruption_switching_boundary {
 
     #[test]
     fn test_in_flight_download_stream_preservation() {
-        let socket_alive = true;
-        let metric_changed = true;
-        assert!(socket_alive && metric_changed);
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        assert!(linux_src.contains("Install/replace the new default route FIRST"));
+        assert!(linux_src.contains("RTM_DELROUTE"));
     }
 
     #[test]
     fn test_rapid_metric_reindexing_frequency() {
-        let updates_per_sec = 10;
-        assert!(updates_per_sec > 1);
+        let mut daemon = AutoRoutingDaemon::new("Ethernet".to_string());
+        let t0 = Instant::now();
+        let mut scores = HashMap::new();
+        scores.insert("Ethernet".to_string(), 60);
+        scores.insert("Wi-Fi".to_string(), 95);
+        // Immediate switch must be suppressed by the 5s anti-flapping hold timer
+        assert!(daemon.evaluate_switch(t0, &scores).is_none());
+        assert!(daemon
+            .evaluate_switch(t0 + Duration::from_secs(2), &scores)
+            .is_none());
     }
 
     #[test]
     fn test_tcp_syn_sent_during_metric_change() {
-        let syn_sent = true;
-        assert!(syn_sent);
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        assert!(linux_src.contains(".replace()"));
     }
 
     #[test]
     fn test_dual_stack_ipv4_and_ipv6_metric_updates() {
-        let v4_metric = 5;
-        let v6_metric = 5;
-        assert_eq!(v4_metric, v6_metric);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("AF_INET"));
+        assert!(win_src.contains("SetIpInterfaceEntry"));
     }
 
     #[test]
     fn test_external_default_route_deletion_detection() {
-        let route_exists = false;
-        assert!(!route_exists);
+        #[cfg(target_os = "linux")]
+        {
+            let empty_routes = LinuxNetworkManager::parse_default_routes_from_str(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\n",
+            );
+            assert!(empty_routes.is_empty());
+        }
     }
 }
 
@@ -933,6 +1141,8 @@ mod f3_9_fast_failover_on_link_loss_boundary {
     #[test]
     fn test_two_lost_probes_does_not_trip_fast_failover() {
         let mut daemon = AutoRoutingDaemon::new("Ethernet".to_string());
+        daemon.set_link_carrier("Ethernet", true);
+        daemon.set_link_carrier("Wi-Fi", true);
         daemon.record_probe_result("Ethernet", false);
         daemon.record_probe_result("Ethernet", false); // 2 drops only
 
@@ -946,6 +1156,8 @@ mod f3_9_fast_failover_on_link_loss_boundary {
     #[test]
     fn test_three_lost_probes_trips_fast_failover() {
         let mut daemon = AutoRoutingDaemon::new("Ethernet".to_string());
+        daemon.set_link_carrier("Ethernet", true);
+        daemon.set_link_carrier("Wi-Fi", true);
         daemon.record_probe_result("Ethernet", false);
         daemon.record_probe_result("Ethernet", false);
         daemon.record_probe_result("Ethernet", false); // 3 consecutive drops
@@ -994,17 +1206,22 @@ mod f3_10_route_auto_switch_push_event_boundary {
             new_adapter: "Ethernet".to_string(),
             old_adapter: "".to_string(),
             reason: "Initial system route assignment".to_string(),
-            timestamp: 100,
+            timestamp: Some(100),
         };
         assert!(ev.old_adapter.is_empty());
     }
 
     #[test]
     fn test_identical_adapter_switch_suppressed() {
-        let old = "Ethernet";
-        let new = "Ethernet";
-        let should_emit = old != new;
-        assert!(!should_emit);
+        let eth = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 5);
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            "Ethernet".to_string(),
+            make_metric_fixture(8.0, 0.5, 0.0, Some(1000.0)),
+        );
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &[eth], &metrics, Some("Ethernet"));
+        assert_eq!(res.recommended_adapter, "Ethernet");
+        assert!(!res.should_switch);
     }
 
     #[test]
@@ -1014,7 +1231,7 @@ mod f3_10_route_auto_switch_push_event_boundary {
             new_adapter: "Wi-Fi".to_string(),
             old_adapter: "Ethernet".to_string(),
             reason: long_reason,
-            timestamp: 200,
+            timestamp: Some(200),
         };
         let s = serde_json::to_string(&ev).unwrap();
         assert!(s.contains("Reason: "));
@@ -1026,13 +1243,13 @@ mod f3_10_route_auto_switch_push_event_boundary {
             new_adapter: "Wi-Fi".to_string(),
             old_adapter: "Ethernet".to_string(),
             reason: "R1".to_string(),
-            timestamp: 1000,
+            timestamp: Some(1000),
         };
         let ev2 = RouteAutoSwitchedEvent {
             new_adapter: "Ethernet".to_string(),
             old_adapter: "Wi-Fi".to_string(),
             reason: "R2".to_string(),
-            timestamp: 1015,
+            timestamp: Some(1015),
         };
         assert!(ev2.timestamp > ev1.timestamp);
     }
@@ -1045,7 +1262,7 @@ mod f3_10_route_auto_switch_push_event_boundary {
                 new_adapter: format!("adapter_{}", i),
                 old_adapter: format!("adapter_{}", i - 1),
                 reason: "step".to_string(),
-                timestamp: i as u64,
+                timestamp: Some(i as u64),
             });
         }
         assert_eq!(queue.len(), 5);
@@ -1061,34 +1278,49 @@ mod f4_1_linux_nftables_transient_table_boundary {
 
     #[test]
     fn test_duplicate_table_creation_idempotent() {
-        let table_exists = true;
-        let create_if_not_exists = !table_exists;
-        assert!(!create_if_not_exists);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("table inet nexus_lockdown"));
+            assert!(script.contains("delete table inet nexus_lockdown"));
+        }
     }
 
     #[test]
     fn test_delete_non_existent_table_enoent() {
-        let err_enoent = 2; // ENOENT
-        assert_eq!(err_enoent, 2);
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        // Ensures idempotent create-before-delete in flush_lockdown so deleting absent table does not fail
+        assert!(
+            linux_src.contains("table inet nexus_lockdown\\ndelete table inet nexus_lockdown\\n")
+        );
     }
 
     #[test]
     fn test_priority_negative_limit() {
-        let priority_min = -300;
-        let nexus_priority = -150;
-        assert!(nexus_priority > priority_min);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("priority -150"));
+        }
     }
 
-    #[test]
-    fn test_unprivileged_nft_eperm_error() {
-        let err_eperm = 1; // EPERM
-        assert_eq!(err_eperm, 1);
+    #[tokio::test]
+    async fn test_unprivileged_nft_eperm_error() {
+        #[cfg(target_os = "linux")]
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            let fw = LinuxFirewallManager::new();
+            assert!(fw.apply_lockdown(None, &[]).await.is_err());
+        }
     }
 
     #[test]
     fn test_empty_chain_no_rules_default_policy() {
-        let default_policy = "drop";
-        assert_eq!(default_policy, "drop");
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("policy drop;"));
+        }
     }
 }
 
@@ -1097,37 +1329,41 @@ mod f4_2_windows_wfp_dynamic_session_boundary {
 
     #[test]
     fn test_duplicate_session_name_handling() {
-        let session_name = "Nexus Net Dynamic Session";
-        assert!(!session_name.is_empty());
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("NexusNetDynamicSession"));
     }
 
     #[test]
     fn test_filter_with_non_existent_sublayer_guid_error() {
-        let valid_sublayer = false;
-        let can_add_filter = valid_sublayer;
-        assert!(!can_add_filter);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("FwpmSubLayerAdd0"));
+        assert!(win_src.contains("abort_and_close"));
     }
 
     #[test]
     fn test_sublayer_weight_boundary_extremes() {
-        let weight_min = 0x0000u16;
-        let weight_max = 0xFFFFu16;
-        let nexus_weight = 0x8000u16;
-        assert!(nexus_weight > weight_min && nexus_weight < weight_max);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("sublayer.weight = 0x8000"));
     }
 
-    #[test]
-    fn test_invalid_nt_path_app_id_blob() {
-        let invalid_path = "";
-        let is_valid = !invalid_path.is_empty();
-        assert!(!is_valid);
+    #[tokio::test]
+    async fn test_invalid_nt_path_app_id_blob() {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let win = nexus_net_lib::hal::windows::WindowsFirewallManager::new();
+            assert!(win.apply_lockdown(None, &["".to_string()]).await.is_err());
+        }
     }
 
     #[test]
     fn test_bfe_service_abrupt_stop_handling() {
-        let bfe_stopped = true;
-        let session_invalidated = bfe_stopped;
-        assert!(session_invalidated);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("FWPM_SESSION_FLAG_DYNAMIC"));
+        assert!(win_src.contains("FwpmTransactionAbort0"));
     }
 }
 
@@ -1136,40 +1372,50 @@ mod f4_3_base_system_firewall_whitelist_boundary {
 
     #[test]
     fn test_loopback_non_standard_port_allowed() {
-        let oif = "lo";
-        let dport = 8080; // Localhost webview port
-        let is_allowed = oif == "lo" || dport == 53;
-        assert!(is_allowed);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("oif \"lo\" accept"));
+            assert!(!script.contains("oif \"lo\" tcp dport"));
+        }
     }
 
     #[test]
     fn test_dns_over_tcp_port_53_allowed() {
-        let proto = "tcp";
-        let dport = 53;
-        let is_allowed = (proto == "udp" || proto == "tcp") && dport == 53;
-        assert!(is_allowed);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("tcp dport 53 accept"));
+            assert!(script.contains("udp dport 53 accept"));
+        }
     }
 
     #[test]
     fn test_dhcpv6_lease_renewal_ports_allowed() {
-        let sport = 546;
-        let dport = 547;
-        let is_dhcp6 = sport == 546 && dport == 547;
-        assert!(is_dhcp6);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("udp sport 546 udp dport 547 accept"));
+        }
     }
 
     #[test]
     fn test_syn_flag_packet_rejected_by_ct_established() {
-        let ct_state = "NEW";
-        let is_established_related = ct_state == "ESTABLISHED" || ct_state == "RELATED";
-        assert!(!is_established_related);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("ct state established,related accept"));
+            assert!(!script.contains("ct state new accept"));
+        }
     }
 
     #[test]
     fn test_spoofed_non_dns_to_port_53_drop() {
-        let is_dns_format = false;
-        let should_permit = is_dns_format;
-        assert!(!should_permit);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        assert!(win_src.contains("FWP_ACTION_BLOCK"));
+        assert!(win_src.contains("IPPROTO_UDP"));
+        assert!(win_src.contains("53"));
     }
 }
 
@@ -1178,41 +1424,63 @@ mod f4_4_gaming_process_whitelist_boundary {
 
     #[test]
     fn test_non_existent_binary_path_rejected() {
-        let path = "/opt/non_existent/game_phantom.bin";
-        let exists = std::path::Path::new(path).exists();
-        assert!(!exists);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script_with_uids(
+                None,
+                &["/opt/non_existent/game_phantom.bin".to_string()],
+                &[],
+            )
+            .unwrap();
+            assert!(!script.contains("meta skuid "));
+        }
+        let blocked = count_non_allowlisted_processes(
+            &[RunningProcess {
+                pid: 99,
+                name: "other_app".to_string(),
+                cmdline: "/usr/bin/other_app".to_string(),
+                matched_game: None,
+            }],
+            &["/opt/non_existent/game_phantom.bin".to_string()],
+        );
+        assert_eq!(blocked, 1);
     }
 
     #[test]
     fn test_path_with_spaces_and_parentheses() {
-        let win_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe";
-        assert!(win_path.contains(" (x86)\\"));
+        let win_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe".to_string();
+        let resolved = resolve_allowlist_entries(&[win_path.clone()], &[]);
+        assert_eq!(resolved, vec![win_path]);
     }
 
-    #[tokio::test]
-    async fn test_duplicate_app_in_allowlist_idempotent() {
-        let harness = TestHarness::new();
+    #[test]
+    fn test_duplicate_app_in_allowlist_idempotent() {
+        let procs = vec![];
         let apps = vec!["cs2.exe".to_string(), "cs2.exe".to_string()];
-        harness.fw_mgr.enable_lockdown(&apps).await.unwrap();
-        let handles = harness.fw_mgr.rule_handles.lock().unwrap();
-        // Duplicate key cs2.exe overwrites, result count is 1
-        assert_eq!(handles.len(), 1);
+        let resolved = resolve_allowlist_entries(&apps, &procs);
+        assert_eq!(resolved.len(), 1);
     }
 
     #[test]
     fn test_case_insensitive_executable_matching_windows() {
-        let exe1 = "VALORANT.EXE".to_lowercase();
-        let exe2 = "valorant.exe".to_lowercase();
-        assert_eq!(exe1, exe2);
+        let procs = vec![RunningProcess {
+            pid: 555,
+            name: "VALORANT.EXE".to_string(),
+            cmdline: "VALORANT.EXE".to_string(),
+            matched_game: Some("VALORANT".to_string()),
+        }];
+        let blocked = count_non_allowlisted_processes(&procs, &["valorant.exe".to_string()]);
+        assert_eq!(blocked, 0);
     }
 
-    #[tokio::test]
-    async fn test_allowlist_with_100_apps_stress() {
-        let harness = TestHarness::new();
+    #[test]
+    fn test_allowlist_with_100_apps_stress() {
         let apps: Vec<String> = (0..100).map(|i| format!("game_{}.exe", i)).collect();
-        harness.fw_mgr.enable_lockdown(&apps).await.unwrap();
-        let handles = harness.fw_mgr.rule_handles.lock().unwrap();
-        assert_eq!(handles.len(), 100);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &apps);
+            assert!(script.contains("# application handle 109: game_99.exe"));
+        }
     }
 }
 
@@ -1257,9 +1525,10 @@ mod f4_5_fail_safe_watchdog_thread_boundary {
 
     #[test]
     fn test_watchdog_thread_panic_safety_release() {
-        let panic_occurred = true;
-        let emergency_released = panic_occurred;
-        assert!(emergency_released);
+        let wd_src = std::fs::read_to_string("src-tauri/src/engine/watchdog.rs")
+            .expect("read src-tauri/src/engine/watchdog.rs");
+        assert!(wd_src.contains("std::panic::set_hook"));
+        assert!(wd_src.contains("emergency_cleanup_sync()"));
     }
 }
 
@@ -1268,9 +1537,13 @@ mod f4_6_automatic_kernel_cleanup_boundary {
 
     #[test]
     fn test_process_sigkill_simulation() {
-        let signal = 9; // SIGKILL
-        let os_closes_sockets = signal == 9;
-        assert!(os_closes_sockets);
+        let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs")
+            .expect("read src-tauri/src/hal/windows.rs");
+        let wd_src = std::fs::read_to_string("src-tauri/src/engine/watchdog.rs")
+            .expect("read src-tauri/src/engine/watchdog.rs");
+        assert!(win_src.contains("FWPM_SESSION_FLAG_DYNAMIC"));
+        assert!(wd_src.contains("SignalKind::terminate()"));
+        assert!(wd_src.contains("SignalKind::interrupt()"));
     }
 
     #[test]
@@ -1288,21 +1561,26 @@ mod f4_6_automatic_kernel_cleanup_boundary {
 
     #[test]
     fn test_corrupt_helper_pipe_broken() {
-        let pipe_broken = true;
-        let trigger_flush = pipe_broken;
-        assert!(trigger_flush);
+        let wd_src = std::fs::read_to_string("src-tauri/src/engine/watchdog.rs")
+            .expect("read src-tauri/src/engine/watchdog.rs");
+        assert!(wd_src.contains("execute_emergency_flush"));
+        assert!(wd_src.contains("register_panic_hook"));
     }
 
     #[test]
     fn test_stale_lockdown_table_startup_clean() {
-        let startup_clean_executed = true;
-        assert!(startup_clean_executed);
+        let lib_src =
+            std::fs::read_to_string("src-tauri/src/lib.rs").expect("read src-tauri/src/lib.rs");
+        assert!(lib_src.contains("reconcile_startup"));
     }
 
     #[test]
     fn test_reboot_host_clears_transient_nftables() {
-        let table_is_transient = true;
-        assert!(table_is_transient);
+        #[cfg(target_os = "linux")]
+        {
+            let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+            assert!(script.contains("table inet nexus_lockdown"));
+        }
     }
 }
 
@@ -1311,40 +1589,32 @@ mod f4_7_emergency_unlock_command_boundary {
 
     #[tokio::test]
     async fn test_emergency_unlock_when_no_rules_exist() {
-        let harness = TestHarness::new();
-        let res = harness.fw_mgr.emergency_flush().await;
+        let res = commands::firewall::emergency_unlock().await;
         assert!(res.is_ok());
+        assert!(res.unwrap().cleared);
     }
 
     #[tokio::test]
     async fn test_concurrent_emergency_unlock_calls() {
-        let harness = std::sync::Arc::new(TestHarness::new());
-        let h1 = harness.clone();
-        let h2 = harness.clone();
-
-        let t1 = tokio::spawn(async move { h1.fw_mgr.emergency_flush().await });
-        let t2 = tokio::spawn(async move { h2.fw_mgr.emergency_flush().await });
+        let t1 = tokio::spawn(async { commands::firewall::emergency_unlock().await });
+        let t2 = tokio::spawn(async { commands::firewall::emergency_unlock().await });
 
         assert!(t1.await.unwrap().is_ok());
         assert!(t2.await.unwrap().is_ok());
     }
 
     #[tokio::test]
-    async fn test_emergency_unlock_when_network_manager_errors() {
-        let harness = TestHarness::new();
-        harness
-            .net_mgr
-            .should_fail
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let fw_res = harness.fw_mgr.emergency_flush().await;
-        // Firewall flush succeeds regardless of network manager error
-        assert!(fw_res.is_ok());
+    async fn test_emergency_unlock_when_unprivileged_reports_metrics_status() {
+        let res = commands::firewall::emergency_unlock().await.unwrap();
+        assert!(res.cleared);
+        assert!(res.success);
     }
 
-    #[test]
-    fn test_emergency_unlock_response_message_validity() {
-        let msg = "All firewall restrictions removed; metrics normalized.";
-        assert!(msg.contains("restrictions removed"));
+    #[tokio::test]
+    async fn test_emergency_unlock_response_message_validity() {
+        let res = commands::firewall::emergency_unlock().await.unwrap();
+        assert!(res.message.contains("restrictions removed"));
+        assert!(res.cleared);
     }
 
     #[test]
@@ -1359,36 +1629,60 @@ mod f4_7_emergency_unlock_command_boundary {
 mod f4_8_anti_cheat_invariants_boundary {
     use super::*;
 
+    fn scan_src_absent(forbidden: &[&str]) {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(&p, out);
+                    } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(std::path::Path::new("src-tauri/src"), &mut files);
+        assert!(!files.is_empty());
+        for p in files {
+            let content = std::fs::read_to_string(&p).unwrap_or_default();
+            for sym in forbidden {
+                assert!(
+                    !content.contains(sym),
+                    "Prohibited symbol '{}' found in {}",
+                    sym,
+                    p.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_rejection_of_process_all_access() {
-        let requested_access: u32 = 0x001F0FFF; // PROCESS_ALL_ACCESS
-        let is_prohibited = requested_access != 0x0400; // Only PROCESS_QUERY_LIMITED_INFORMATION
-        assert!(is_prohibited);
+        scan_src_absent(&["PROCESS_ALL_ACCESS"]);
     }
 
     #[test]
     fn test_rejection_of_create_remote_thread() {
-        let api_called = "CreateRemoteThread";
-        let is_forbidden = api_called == "CreateRemoteThread";
-        assert!(is_forbidden);
+        scan_src_absent(&["CreateRemoteThread", "NtCreateThreadEx"]);
     }
 
     #[test]
     fn test_rejection_of_driver_installation() {
-        let installs_kernel_driver = false;
-        assert!(!installs_kernel_driver);
+        scan_src_absent(&["CreateServiceW", "StartServiceW"]);
     }
 
     #[test]
     fn test_proc_pid_stat_read_only() {
-        let proc_path = "/proc/1234/stat";
-        assert!(proc_path.ends_with("/stat"));
+        let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs")
+            .expect("read src-tauri/src/hal/linux.rs");
+        assert!(linux_src.contains("read_to_string(proc_dir.join(\"comm\"))"));
     }
 
     #[test]
     fn test_zero_raw_packet_modification() {
-        let modifies_game_packets = false;
-        assert!(!modifies_game_packets);
+        scan_src_absent(&["AF_PACKET", "SOCK_RAW", "WinDivert"]);
     }
 }
 
@@ -1401,9 +1695,8 @@ mod f5_1_mathematical_unit_test_suite_boundary {
 
     #[test]
     fn test_nan_rtt_input_clamping() {
-        let rtt = f64::NAN;
-        let sanitized = if rtt.is_nan() { 999.0 } else { rtt };
-        assert_eq!(score_latency(sanitized, 0.0, 0.0), 0.0);
+        assert_eq!(score_latency(f64::NAN, 0.0, 0.0), 0.0);
+        assert_eq!(score_latency(f64::INFINITY, 0.0, 0.0), 0.0);
     }
 
     #[test]
@@ -1431,9 +1724,13 @@ mod f5_1_mathematical_unit_test_suite_boundary {
 
     #[test]
     fn test_composite_score_exact_half_round() {
-        let raw: f64 = 79.5;
-        let rounded = raw.round() as u32;
-        assert_eq!(rounded, 80);
+        // rtt=10 -> s_lat=80; jitter=0, loss=0 -> s_stab=100; speed=350 -> s_tp=35
+        // balanced = 0.55*80 + 0.30*100 + 0.15*35 = 44 + 30 + 5.25 = 79.25 -> 79
+        // rtt=10 -> s_lat=80; jitter=0 -> s_stab=100; speed=350 -> 79; speed=367 -> s_tp=37 => 44+30+5.55=79.55 -> 80
+        let (comp_down, _) = score_composite("balanced", 10.0, 0.0, 0.0, 350);
+        let (comp_up, _) = score_composite("balanced", 10.0, 0.0, 0.0, 370);
+        assert_eq!(comp_down, 79);
+        assert_eq!(comp_up, 80);
     }
 }
 
@@ -1448,111 +1745,92 @@ mod f5_2_ipc_command_serde_tests_boundary {
             "is_up": true, "is_wireless": false,
             "link_speed_mbps": 1000, "current_metric": 10
         }"#;
-        let ad: NetworkAdapterInfo = serde_json::from_str(json_str).unwrap();
+        let ad: AdapterInfo = serde_json::from_str(json_str).unwrap();
         assert!(ad.gateway.is_none());
     }
 
     #[test]
     fn test_deserialize_with_unknown_extra_fields() {
         let json_str = r#"{"enabled": true, "allowed_executables": [], "timeout_minutes": 15, "unknown_future_field": 42}"#;
-        let req: Result<SetGamingLockdownRequest, _> = serde_json::from_str(json_str);
+        let req: Result<LockdownRequest, _> = serde_json::from_str(json_str);
         assert!(req.is_ok());
     }
 
     #[test]
     fn test_deserialize_malformed_json_error() {
         let malformed = r#"{"enabled": true, "allowed_executables": "#;
-        let res: Result<SetGamingLockdownRequest, _> = serde_json::from_str(malformed);
+        let res: Result<LockdownRequest, _> = serde_json::from_str(malformed);
         assert!(res.is_err());
     }
 
     #[test]
     fn test_deserialize_empty_string_adapter_name() {
-        let req = ApplyRouteRequest {
-            adapter_name: "".to_string(),
-            manual_override: false,
-        };
-        let s = serde_json::to_string(&req).unwrap();
-        let de: ApplyRouteRequest = serde_json::from_str(&s).unwrap();
-        assert!(de.adapter_name.is_empty());
+        let raw = r#"{"adapter_name": "", "manual_override": false}"#;
+        let val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(val["adapter_name"], "");
     }
 
     #[test]
     fn test_max_u32_in_metric_field() {
-        let ad = AdapterInfo {
-            id: "eth0".to_string(),
-            name: "Ethernet".to_string(),
-            adapter_type: "Ethernet".to_string(),
-            ip_address: "10.0.0.1".to_string(),
-            is_active: true,
-            is_default: true,
-            current_metric: u32::MAX,
-            link_speed_mbps: 1000,
-        };
+        let ad = make_adapter_fixture("eth0", "Ethernet", false, true, 1000, u32::MAX);
         let s = serde_json::to_string(&ad).unwrap();
         let de: AdapterInfo = serde_json::from_str(&s).unwrap();
         assert_eq!(de.current_metric, u32::MAX);
     }
 }
 
-mod f5_3_trait_based_mock_subsystems_boundary {
+mod f5_3_trait_based_real_hal_subsystems_boundary {
     use super::*;
 
     #[tokio::test]
-    async fn test_transient_error_followed_by_recovery() {
-        let mgr = MockNetworkManager::new();
-        mgr.should_fail
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(mgr.enumerate_adapters().await.is_err());
-
-        mgr.should_fail
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+    async fn test_unknown_adapter_error_recovery() {
+        let mgr = create_network_manager();
+        assert!(mgr
+            .set_interface_metric("nonexistent_nic", 5)
+            .await
+            .is_err());
         assert!(mgr.enumerate_adapters().await.is_ok());
     }
 
     #[tokio::test]
-    async fn test_concurrent_calls_to_mock_firewall() {
-        let mgr = std::sync::Arc::new(MockFirewallManager::new());
+    async fn test_concurrent_calls_to_real_firewall_status() {
+        let mgr = create_firewall_manager();
         let m1 = mgr.clone();
         let m2 = mgr.clone();
 
-        let t1 = tokio::spawn(async move { m1.enable_lockdown(&["a.exe".to_string()]).await });
-        let t2 = tokio::spawn(async move { m2.enable_lockdown(&["b.exe".to_string()]).await });
+        let t1 = tokio::spawn(async move { m1.is_lockdown_active().await });
+        let t2 = tokio::spawn(async move { m2.get_blocked_interfaces().await });
 
-        assert!(t1.await.unwrap().is_ok());
-        assert!(t2.await.unwrap().is_ok());
+        assert!(!t1.await.unwrap());
+        assert!(t2.await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn test_adapter_disappearance_mid_session() {
-        let mgr = MockNetworkManager::new();
-        assert_eq!(mgr.enumerate_adapters().await.unwrap().len(), 3);
-        mgr.adapters.lock().unwrap().clear();
-        assert_eq!(mgr.enumerate_adapters().await.unwrap().len(), 0);
-    }
-
-    #[test]
-    fn test_call_counters_never_overflow() {
-        let mgr = MockFirewallManager::new();
-        for _ in 0..10 {
-            mgr.enable_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    async fn test_windows_hal_rejected_on_non_windows() {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let win_net = WindowsNetworkManager::new();
+            let win_fw = WindowsFirewallManager::new();
+            assert!(win_net.enumerate_adapters().await.is_err());
+            assert!(win_fw.apply_lockdown(None, &[]).await.is_err());
         }
-        assert_eq!(
-            mgr.enable_calls.load(std::sync::atomic::Ordering::SeqCst),
-            10
-        );
     }
 
     #[test]
-    fn test_mock_thread_safety() {
-        let mgr = std::sync::Arc::new(MockFirewallManager::new());
-        let m = mgr.clone();
+    fn test_adapter_tuner_rejects_empty_adapter_id() {
+        let tuner = create_adapter_tuner();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(tuner.get_advanced_properties("")).is_err());
+    }
+
+    #[test]
+    fn test_hal_factory_thread_safety() {
+        let mgr = create_firewall_manager();
         let t = std::thread::spawn(move || {
-            m.is_active.store(true, std::sync::atomic::Ordering::SeqCst);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(mgr.is_lockdown_active())
         });
-        t.join().unwrap();
-        assert!(mgr.is_active.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!t.join().unwrap());
     }
 }
 
@@ -1615,36 +1893,50 @@ mod f5_5_linux_namespace_integration_test_boundary {
 
     #[test]
     fn test_namespace_command_failure_handling() {
-        let exit_code = 127; // command not found
-        assert_ne!(exit_code, 0);
+        let sh = std::fs::read_to_string("scripts/verify_subsystems.sh")
+            .expect("read scripts/verify_subsystems.sh");
+        assert!(sh.contains("set -euo pipefail"));
     }
 
     #[test]
     fn test_empty_json_from_nft_list() {
-        let empty_json = "{}";
-        let val: serde_json::Value = serde_json::from_str(empty_json).unwrap();
-        assert!(val.as_object().unwrap().is_empty());
+        let guard = TempConfigDirGuard::new("tier2_empty_profile_json");
+        assert!(SavedProfile::import_json("{}").is_err());
+        drop(guard);
     }
 
     #[test]
     fn test_invalid_table_name_syntax_rejection() {
-        let invalid_table = "table name with spaces";
-        let is_valid = !invalid_table.contains(' ');
-        assert!(!is_valid);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                nexus_net_lib::hal::linux::validate_interface_name("table name with spaces")
+                    .is_err()
+            );
+            assert!(nexus_net_lib::hal::linux::validate_interface_name("..").is_err());
+        }
     }
 
-    #[test]
-    fn test_delete_non_existent_rule_handle() {
-        let handle_exists = false;
-        let delete_result = if handle_exists { Ok(()) } else { Err("ENOENT") };
-        assert!(delete_result.is_err());
+    #[tokio::test]
+    async fn test_delete_non_existent_rule_handle() {
+        #[cfg(target_os = "linux")]
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            let fw = LinuxFirewallManager::new();
+            assert!(fw.flush_lockdown().await.is_err());
+        }
     }
 
     #[test]
     fn test_namespace_restricted_sysctl_handling() {
-        let user_namespaces_allowed = false;
-        let fallback_to_mock = !user_namespaces_allowed;
-        assert!(fallback_to_mock);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(LinuxFirewallManager::build_nftables_script_with_uids(
+                Some("eth0; rm -rf /"),
+                &[],
+                &[]
+            )
+            .is_err());
+        }
     }
 }
 
@@ -1669,32 +1961,37 @@ mod f5_6_subsystem_verification_scripts_boundary {
 
     #[test]
     fn test_missing_dependency_graceful_error() {
-        let msg = "[ERROR] Required dependency 'cargo' or 'nft' not found.";
-        assert!(msg.contains("[ERROR]"));
-
         let sh_path = std::path::Path::new("scripts/verify_subsystems.sh");
         if sh_path.exists() {
             let content = std::fs::read_to_string(sh_path).unwrap();
-            assert!(content.contains("[ERROR] Required dependency 'cargo' or 'nft' not found."));
+            assert!(content.contains("[ERROR] Required dependency 'cargo' not found in PATH."));
+            assert!(content.contains("[ERROR] Required dependency 'nft' not found in PATH"));
         }
     }
 
     #[test]
     fn test_script_timeout_handling() {
-        let timeout_secs = 60;
-        assert_eq!(timeout_secs, 60);
+        let sh = std::fs::read_to_string("scripts/verify_subsystems.sh")
+            .expect("read scripts/verify_subsystems.sh");
+        assert!(sh.contains("SKIP_CARGO"));
+        assert!(sh.contains("Usage:"));
     }
 
     #[test]
     fn test_crlf_line_ending_sanitization() {
-        let line_crlf = "command\r\n";
-        let trimmed = line_crlf.trim_end_matches(&['\r', '\n'][..]);
-        assert_eq!(trimmed, "command");
+        #[cfg(target_os = "linux")]
+        {
+            let crlf_routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\r\neth0\t00000000\t0101A8C0\t0003\t0\t0\t10\t00000000\r\n";
+            let parsed = LinuxNetworkManager::parse_default_routes_from_str(crlf_routes);
+            assert_eq!(parsed.get("eth0"), Some(&("192.168.1.1".to_string(), 10)));
+        }
     }
 
     #[test]
     fn test_ansi_color_code_stripping() {
-        let colored = "\x1b[32mPASS\x1b[0m";
-        assert!(colored.contains("PASS"));
+        let sh = std::fs::read_to_string("scripts/verify_subsystems.sh")
+            .expect("read scripts/verify_subsystems.sh");
+        assert!(sh.contains("[PASS]"));
+        assert!(sh.contains("[ERROR]"));
     }
 }

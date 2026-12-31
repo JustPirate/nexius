@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryMetric {
@@ -26,47 +25,4 @@ pub struct TelemetryTickEvent {
     pub throughput: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<u64>,
-}
-
-impl TelemetryMetric {
-    pub fn mock_metrics() -> HashMap<String, Self> {
-        let mut map = HashMap::new();
-        map.insert(
-            "Wi-Fi".to_string(),
-            Self {
-                latency_ms: 9.2,
-                jitter_ms: 1.1,
-                packet_loss_pct: 0.0,
-                bytes_rx_sec: 67108864,
-                bytes_tx_sec: 19398656,
-                throughput_mbps: Some(512.0),
-                last_updated: Some(1793235600),
-            },
-        );
-        map.insert(
-            "Ethernet".to_string(),
-            Self {
-                latency_ms: 21.0,
-                jitter_ms: 2.4,
-                packet_loss_pct: 0.0,
-                bytes_rx_sec: 131072000,
-                bytes_tx_sec: 131072000,
-                throughput_mbps: Some(1000.0),
-                last_updated: Some(1793235600),
-            },
-        );
-        map.insert(
-            "USB tethering".to_string(),
-            Self {
-                latency_ms: 28.0,
-                jitter_ms: 4.8,
-                packet_loss_pct: 0.0,
-                bytes_rx_sec: 40894464,
-                bytes_tx_sec: 12582912,
-                throughput_mbps: Some(312.0),
-                last_updated: Some(1793235600),
-            },
-        );
-        map
-    }
 }

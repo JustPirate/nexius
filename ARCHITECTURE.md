@@ -19,7 +19,12 @@ Nexus Net employs a layered, decoupled architecture separating the presentation 
 │                                                                        │
 │   ┌─────────────────────┐  ┌─────────────────────┐  ┌──────────────┐  │
 │   │    Probe Engine     │  │   Scoring Engine    │  │ Game Watcher │  │
-│   │ (ICMP/UDP telemetry)│  │ (Objective weights) │  │(Process scan)│  │
+│   │ (UDP DNS telemetry) │  │ (Objective weights) │  │(Process scan)│  │
+│   └──────────┬──────────┘  └──────────┬──────────┘  └───────┬──────┘  │
+│              │                        │                     │         │
+│   ┌──────────┴──────────┐  ┌──────────┴──────────┐  ┌───────┴──────┐  │
+│   │ Diagnostics Engine  │  │   Watchdog Engine   │  │  AppConfig   │  │
+│   │ (4-stage pipeline)  │  │ (15m lease / 5s hb) │  │ (JSON store) │  │
 │   └──────────┬──────────┘  └──────────┬──────────┘  └───────┬──────┘  │
 │              │                        │                     │         │
 │              ▼                        ▼                     ▼         │
@@ -36,8 +41,8 @@ Nexus Net employs a layered, decoupled architecture separating the presentation 
 │           LINUX PLATFORM             │ │       WINDOWS PLATFORM        │
 │ • Netlink (rtnetlink)                │ │ • Win32 IP Helper (IPHLPAPI)  │
 │ • nftables (transient ruleset)       │ │ • Windows Filtering Platform  │
-│ • /proc & cgroup v2 tracking         │ │ • Toolhelp32 / WMI snapshot   │
-│ • sysfs & ethtool                    │ │ • NetAdapter PowerShell / WMI │
+│ • /proc process & UID tracking       │ │ • Toolhelp32 snapshot         │
+│ • sysfs, ip link & iw                │ │ • NetAdapter PowerShell       │
 └──────────────────────────────────────┘ └───────────────────────────────┘
 ```
 
@@ -96,9 +101,13 @@ Nexus Net employs a layered, decoupled architecture separating the presentation 
   * Blocks all connections by default *except* where `FWPM_CONDITION_ALE_APP_ID` matches the path of allowlisted executables (e.g., `valorant.exe`, `Discord.exe`).
   * Bound to a dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`), ensuring that if Nexus Net exits, the OS immediately releases all firewall blocks.
 
-### 2.5. Process & Game Watcher
-* Periodically inspects running system processes against a local database of known games and launchers (`Steam`, `RiotClient`, `EpicGamesLauncher`, `cs2.exe`, `valorant.exe`).
-* Triggers profile transitions automatically when game launches are detected (if Auto-Detect is enabled).
+### 2.5. Process & Game Watcher (`engine/process_watcher.rs`)
+* Periodically inspects running system processes via `ProcessWatcher` (`/proc/<pid>/{comm,cmdline,exe}` on Linux, `CreateToolhelp32Snapshot` on Windows) against known game executables (*VALORANT*, *Counter-Strike 2*, *Apex Legends*, *Fortnite*, *Overwatch 2*) and custom user titles.
+* Emits `game://detected` push events when a newly launched game is detected and resolves UI allowlist categories (*Game launcher*, *Voice chat*, *Anti-cheat / helper*) to real running executables.
+
+### 2.6. Diagnostics Engine (`engine/diagnostics.rs`) & Persistence (`AppConfig`)
+* Executes a 4-stage pipeline (`run_diagnostics`): (1) link/gateway validation, (2) unprivileged UDP DNS probe reachability and loss measurement, (3) hop-by-hop path / bufferbloat inspection (`mtr` / `ping` / probe delta), and (4) interface throughput verification.
+* Persists user preferences, custom games, allowlists, and imported JSON profiles (`SavedProfile`) via `AppConfig` under `NEXUS_NET_CONFIG_DIR` or platform config directory (`$XDG_CONFIG_HOME/nexus-net` / `%APPDATA%\nexus-net`).
 
 ---
 
@@ -132,37 +141,54 @@ pub struct TelemetryReading {
 /// Abstract contract for managing network interfaces and routing
 #[async_trait]
 pub trait NetworkManager: Send + Sync {
-    async fn enumerate_adapters(&self) -> Result<Vec<NetworkAdapter>, String>;
-    async fn set_interface_metric(&self, adapter_id: &str, metric: u32) -> Result<(), String>;
-    async fn get_default_gateway(&self, adapter_id: &str) -> Result<String, String>;
+    async fn enumerate_adapters(&self) -> Result<Vec<AdapterInfo>, String>;
+    async fn set_interface_metric(&self, adapter_name: &str, metric: u32) -> Result<(), String>;
+    async fn restore_default_metrics(&self) -> Result<(), String>;
 }
 
 /// Abstract contract for strict Gaming Lockdown firewall enforcement
 #[async_trait]
 pub trait FirewallManager: Send + Sync {
-    async fn enable_lockdown(&self, allowed_executables: &[String]) -> Result<(), String>;
-    async fn disable_lockdown(&self) -> Result<(), String>;
-    async fn emergency_flush(&self) -> Result<(), String>;
+    async fn apply_lockdown(
+        &self,
+        preferred_adapter: Option<&str>,
+        allowed_executables: &[String],
+    ) -> Result<u32, String>;
+    async fn flush_lockdown(&self) -> Result<u32, String>;
     async fn is_lockdown_active(&self) -> bool;
+    async fn get_blocked_interfaces(&self) -> Vec<String>;
+    async fn enable_lockdown(&self, allowed_executables: &[String]) -> Result<(), String>;
+    async fn disable_lockdown(&self) -> Result<u32, String>;
+    async fn emergency_flush(&self) -> Result<u32, String>;
 }
 
 /// Abstract contract for observing running game processes
 #[async_trait]
 pub trait ProcessWatcher: Send + Sync {
-    async fn scan_running_games(&self, known_game_exes: &[String]) -> Result<Vec<String>, String>;
+    async fn list_running_processes(&self) -> Result<Vec<RunningProcess>, String>;
+    async fn scan_running_games(
+        &self,
+        known_executables: &[String],
+    ) -> Result<Vec<RunningProcess>, String>;
 }
 
-/// Abstract contract for querying and applying Wi-Fi adapter properties
+/// Abstract contract for querying and applying adapter properties
 #[async_trait]
 pub trait AdapterTuner: Send + Sync {
-    async fn get_advanced_properties(&self, adapter_name: &str) -> Result<Vec<AdapterProperty>, String>;
-    async fn set_property(&self, adapter_name: &str, key: &str, value: &str) -> Result<(), String>;
+    async fn get_advanced_properties(
+        &self,
+        adapter_id: &str,
+    ) -> Result<Vec<AdapterProperty>, String>;
+    async fn set_property(&self, adapter_id: &str, key: &str, value: &str) -> Result<(), String>;
+    async fn reset_properties(&self, adapter_id: &str) -> Result<(), String>;
 }
 ```
 
 ---
 
-## 4. Session Runtime Flow
+## 4. IPC Command Surface & Session Runtime Flow
+
+The Tauri v2 backend exposes 20 strongly-typed IPC commands (`get_network_adapters`, `refresh_network_adapters`, `get_live_metrics`, `evaluate_optimal_route`, `apply_preferred_route`, `set_auto_routing`, `set_gaming_lockdown`, `get_lockdown_status`, `emergency_unlock`, `pulse_heartbeat`, `get_adapter_properties`, `set_adapter_property`, `reset_adapter_properties`, `run_diagnostics`, `scan_running_processes`, `load_app_config`, `save_app_config`, `list_saved_profiles`, `import_profile_json`, `delete_saved_profile`) and emits 4 push events (`telemetry://tick`, `route://auto-switched`, `game://detected`, `watchdog://tripped`).
 
 ```mermaid
 sequenceDiagram
@@ -172,30 +198,30 @@ sequenceDiagram
     participant Core as Tauri Core Engine
     participant Watchdog as Watchdog Timer
     participant HAL as OS HAL (WFP/nftables)
-    participant Game as Game Executable
 
     User->>UI: Selects "VALORANT" & clicks START SESSION
-    UI->>Core: invoke('start_gaming_session', { game: 'VALORANT' })
-    Core->>HAL: scan_running_games()
-    Core->>Core: Compute optimal route for current goal
+    UI->>Core: invoke('evaluate_optimal_route', { goal })
+    Core->>HAL: enumerate_adapters() / scan_running_processes()
     Core->>HAL: set_interface_metric(best_adapter, 5)
     
     opt Gaming Lockdown Active
-        Core->>HAL: enable_lockdown(['valorant.exe', 'Discord.exe'])
-        Core->>Watchdog: arm_lease(timeout_minutes: 15)
+        UI->>Core: invoke('set_gaming_lockdown', { enabled: true, allowed_executables, timeout_minutes })
+        Core->>HAL: apply_lockdown(preferred_adapter, resolved_allowed)
+        Core->>Watchdog: arm(lease_seconds)
     end
     
-    Core-->>UI: emit('session_started', session_state)
-    
-    loop Every 2 Seconds
-        Core->>UI: emit('telemetry_update', live_metrics)
-        Watchdog->>Core: verify_heartbeat()
+    loop Every 2 Seconds (1s when active gaming session + adaptiveProbes)
+        Core-->>UI: emit('telemetry://tick', live_metrics)
+    end
+
+    loop Every 5 Seconds (while Gaming Lockdown is active)
+        UI->>Core: invoke('pulse_heartbeat')
+        Core->>Watchdog: refresh heartbeat lease
     end
     
-    User->>UI: Clicks END SESSION (or safety timeout expires)
-    UI->>Core: invoke('end_gaming_session')
+    User->>UI: Clicks END SESSION (or emergency_unlock)
+    UI->>Core: invoke('set_gaming_lockdown', { enabled: false })
     Core->>Watchdog: disarm()
-    Core->>HAL: disable_lockdown()
+    Core->>HAL: flush_lockdown()
     Core->>HAL: restore_default_metrics()
-    Core-->>UI: emit('session_ended')
 ```

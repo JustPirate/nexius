@@ -1,10 +1,9 @@
 /**
- * Adversarial Stress and Fuzzing Test Suite for Nexus Net Frontend (Chart & IPC Mock)
- * Empirical Challenger: challenger_m1_1
+ * Adversarial Stress and Fuzzing Test Suite for Nexus Net Frontend (Chart & Tauri IPC Bridge)
  */
 
 import { RollingBuffer, generateSparklinePath, updateLivePerformanceChart } from '../src-ui/js/chart.js';
-import { invoke, listen } from '../src-ui/js/ipc.js';
+import { invoke, listen, isTauri } from '../src-ui/js/ipc.js';
 
 let passed = 0;
 let failed = 0;
@@ -102,34 +101,12 @@ async function runTests() {
     assert(!pathSmall.includes('NaN'), 'Subnormal numbers (1e-30) produce valid path');
   }
 
-  // Test 9: NaN input handling (Vulnerability probing)
+  // Test 9 & 10: NaN and Infinity input sanitization
   {
     const pathNaN = generateSparklinePath([10, NaN, 20]);
-    if (pathNaN.includes('NaN')) {
-      findings.push({
-        severity: 'MEDIUM',
-        target: 'generateSparklinePath',
-        issue: 'NaN sample input propagates directly into SVG path coordinates ("M 0 NaN L ..."), producing invalid SVG syntax.'
-      });
-      console.warn(`    [EMPIRICAL VULNERABILITY DETECTED]: generateSparklinePath([10, NaN, 20]) produces: "${pathNaN}"`);
-    } else {
-      assert(!pathNaN.includes('NaN'), 'NaN safely sanitized');
-    }
-  }
-
-  // Test 10: Infinity input handling (Vulnerability probing)
-  {
+    assert(!pathNaN.includes('NaN'), 'NaN safely sanitized');
     const pathInf = generateSparklinePath([10, Infinity, 20]);
-    if (pathInf.includes('NaN') || pathInf.includes('Infinity')) {
-      findings.push({
-        severity: 'MEDIUM',
-        target: 'generateSparklinePath',
-        issue: 'Infinity sample input causes (Infinity - min)/range to evaluate to NaN or Infinity, producing invalid SVG path.'
-      });
-      console.warn(`    [EMPIRICAL VULNERABILITY DETECTED]: generateSparklinePath([10, Infinity, 20]) produces: "${pathInf}"`);
-    } else {
-      assert(!pathInf.includes('NaN') && !pathInf.includes('Infinity'), 'Infinity safely sanitized');
-    }
+    assert(!pathInf.includes('NaN') && !pathInf.includes('Infinity'), 'Infinity safely sanitized');
   }
 
   console.log('\n====================================================');
@@ -139,21 +116,19 @@ async function runTests() {
   // Test 11: Missing DOM elements and null checks
   {
     let setAttrCalled = 0;
-    const mockSvg = {
+    const svgEl = {
       querySelector: (sel) => {
-        if (sel === '.chart-line') return { setAttribute: (k, v) => setAttrCalled++ };
-        if (sel === '.chart-area') return { setAttribute: (k, v) => setAttrCalled++ };
+        if (sel === '.chart-line') return { setAttribute: () => setAttrCalled++ };
+        if (sel === '.chart-area') return { setAttribute: () => setAttrCalled++ };
         return null;
       }
     };
-    updateLivePerformanceChart(mockSvg, [10, 20, 15]);
+    updateLivePerformanceChart(svgEl, [10, 20, 15]);
     assert(setAttrCalled === 2, 'updateLivePerformanceChart sets both .chart-line and .chart-area');
 
-    // With null svg
     updateLivePerformanceChart(null, [10, 20]);
     assert(true, 'updateLivePerformanceChart handles null svg gracefully');
 
-    // With missing children
     const emptySvg = { querySelector: () => null };
     updateLivePerformanceChart(emptySvg, [10, 20]);
     assert(true, 'updateLivePerformanceChart handles missing child elements gracefully');
@@ -162,31 +137,145 @@ async function runTests() {
   // Test 12: updateLivePerformanceChart with NaN / Infinity
   {
     let lineD = '';
-    const mockSvg = {
+    const svgEl = {
       querySelector: (sel) => {
         if (sel === '.chart-line') return { setAttribute: (k, v) => { lineD = v; } };
         return { setAttribute: () => {} };
       }
     };
-    updateLivePerformanceChart(mockSvg, [10, NaN, 25]);
-    if (lineD.includes('NaN')) {
-      findings.push({
-        severity: 'MEDIUM',
-        target: 'updateLivePerformanceChart',
-        issue: 'NaN values produce "d" attributes containing NaN coordinates in live performance chart.'
-      });
-      console.warn(`    [EMPIRICAL VULNERABILITY DETECTED]: live performance chart d attribute contains NaN: "${lineD}"`);
-    }
+    updateLivePerformanceChart(svgEl, [10, NaN, 25]);
+    assert(!lineD.includes('NaN'), 'live performance chart sanitizes NaN values');
   }
 
   console.log('\n====================================================');
-  console.log('4. ADVERSARIAL STRESS TESTING: Dual-Mode IPC Mock Bridge');
+  console.log('4. FAIL-CLOSED IPC CONTRACT (NO window.__TAURI__)');
   console.log('====================================================');
 
-  // Test 13: Standard commands invocation
+  // Test 13: Without window.__TAURI__, ipc.js must fail explicitly with zero fallback
+  {
+    assert(isTauri === false, 'isTauri is false when window.__TAURI__ is absent');
+
+    let invokeErr = null;
+    try {
+      await invoke('get_network_adapters');
+    } catch (err) {
+      invokeErr = err;
+    }
+    assert(
+      invokeErr instanceof Error && invokeErr.message === 'Tauri IPC runtime unavailable',
+      'invoke() rejects with "Tauri IPC runtime unavailable" when window.__TAURI__ is absent'
+    );
+
+    let listenErr = null;
+    try {
+      await listen('telemetry://tick', () => {});
+    } catch (err) {
+      listenErr = err;
+    }
+    assert(
+      listenErr instanceof Error && listenErr.message === 'Tauri event runtime unavailable',
+      'listen() rejects with "Tauri event runtime unavailable" when window.__TAURI__ is absent'
+    );
+  }
+
+  console.log('\n====================================================');
+  console.log('5. TEST-INJECTED window.__TAURI__ IPC BRIDGE STRESS');
+  console.log('====================================================');
+
+  // Inject test window.__TAURI__ bridge simulating Tauri v2 global IPC runtime
+  const listeners = new Map();
+  let autoRoutingState = true;
+  let lockdownActive = false;
+  let savedConfig = {
+    profile: 'Competitive',
+    optimizer_goal: 'latency',
+    auto_route: true,
+    preferred_network: 'Wi-Fi',
+    timeout_minutes: 15,
+    custom_games: [],
+    allowed_apps: ['Selected game', 'Game launcher', 'Voice chat'],
+    settings: { autoDetect: true, adaptiveProbes: true, notifications: true }
+  };
+  const savedProfiles = [];
+
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke: async (cmd, args) => {
+          switch (cmd) {
+            case 'get_network_adapters':
+            case 'refresh_network_adapters':
+              return [
+                { id: 'wlan0', name: 'Wi-Fi', display_name: 'Wireless', is_up: true, is_wireless: true, link_speed_mbps: 512, current_metric: 10 },
+                { id: 'eth0', name: 'Ethernet', display_name: 'Ethernet', is_up: true, is_wireless: false, link_speed_mbps: 1000, current_metric: 25 }
+              ];
+            case 'get_live_metrics':
+              return {
+                'Wi-Fi': { latency_ms: 9.2, jitter_ms: 1.1, packet_loss_pct: 0.0, bytes_rx_sec: 1024, bytes_tx_sec: 512 },
+                'Ethernet': { latency_ms: 21.0, jitter_ms: 2.4, packet_loss_pct: 0.0, bytes_rx_sec: 2048, bytes_tx_sec: 1024 }
+              };
+            case 'evaluate_optimal_route': {
+              const goal = args?.goal || args?.optimization_goal || 'latency';
+              const rec = goal === 'throughput' ? 'Ethernet' : 'Wi-Fi';
+              return { recommended_adapter: rec, explanation: `${rec} optimal`, rankings: [], should_switch: false };
+            }
+            case 'apply_preferred_route': {
+              const adapter = args?.adapter_name;
+              if (!adapter) throw new Error('Unknown adapter');
+              return { success: true, active_preferred: adapter, metric_assigned: 5 };
+            }
+            case 'set_auto_routing':
+              autoRoutingState = Boolean(args?.enabled);
+              return autoRoutingState;
+            case 'set_gaming_lockdown':
+              lockdownActive = args?.enabled ?? true;
+              return {
+                status: lockdownActive ? 'active' : 'inactive',
+                active: lockdownActive,
+                blocked_app_count_estimate: lockdownActive ? 14 : 0,
+                watchdog_lease_seconds: lockdownActive ? (Number(args?.timeout_minutes ?? 15) * 60) : 0,
+                expires_at_unix: lockdownActive ? Math.floor(Date.now() / 1000) + 900 : 0
+              };
+            case 'get_lockdown_status':
+              return { status: lockdownActive ? 'active' : 'inactive', active: lockdownActive, blocked_app_count_estimate: 0 };
+            case 'emergency_unlock':
+              lockdownActive = false;
+              return { cleared: true, success: true, rules_flushed: 6, metrics_restored: true, message: 'Cleared' };
+            case 'pulse_heartbeat':
+              return true;
+            case 'load_app_config':
+              return savedConfig;
+            case 'save_app_config':
+              savedConfig = args?.config || savedConfig;
+              return null;
+            case 'list_saved_profiles':
+              return savedProfiles;
+            default:
+              throw new Error(`Unknown command: ${cmd}`);
+          }
+        }
+      },
+      event: {
+        listen: async (eventName, cb) => {
+          if (!listeners.has(eventName)) listeners.set(eventName, new Set());
+          listeners.get(eventName).add(cb);
+          return () => listeners.get(eventName)?.delete(cb);
+        }
+      }
+    }
+  };
+
+  function emitTauriEvent(eventName, payload) {
+    const cbs = listeners.get(eventName);
+    if (cbs) {
+      for (const cb of cbs) cb({ payload });
+    }
+  }
+
+  // Test 14: Standard commands via injected __TAURI__ bridge
   {
     const adapters = await invoke('get_network_adapters');
-    assert(Array.isArray(adapters) && adapters.length === 3, 'get_network_adapters returns 3 adapters');
+    assert(Array.isArray(adapters) && adapters.length === 2, 'get_network_adapters returns 2 adapters');
 
     const metrics = await invoke('get_live_metrics');
     assert(metrics['Wi-Fi'] && metrics['Ethernet'], 'get_live_metrics returns Wi-Fi and Ethernet');
@@ -207,36 +296,30 @@ async function runTests() {
     assert(unlock.cleared && unlock.success, 'emergency_unlock succeeds');
   }
 
-  // Test 14: invoke with null args (Vulnerability probing)
+  // Test 15: Null args forwarding & error propagation
   {
-    for (const cmd of ['evaluate_optimal_route', 'apply_preferred_route', 'set_gaming_lockdown']) {
-      try {
-        await invoke(cmd, null);
-        assert(true, `${cmd} survived null args`);
-      } catch (err) {
-        findings.push({
-          severity: 'LOW',
-          target: `invoke('${cmd}', null)`,
-          issue: `Invoking ${cmd} with null args throws uncaught TypeError: ${err.message}`
-        });
-        console.warn(`    [EMPIRICAL DEFECT DETECTED]: invoke('${cmd}', null) throws TypeError: ${err.message}`);
-      }
-    }
-  }
+    const resNull = await invoke('evaluate_optimal_route', null);
+    assert(resNull.recommended_adapter === 'Wi-Fi', 'invoke forwards safeArgs {} when args is null');
 
-  // Test 15: Unknown command error propagation
-  {
+    let missingErr = null;
+    try {
+      await invoke('apply_preferred_route', null);
+    } catch (err) {
+      missingErr = err;
+    }
+    assert(missingErr !== null, 'apply_preferred_route with missing adapter_name rejects');
+
+    let unknownErr = null;
     try {
       await invoke('invalid_nonexistent_command', {});
-      assert(false, 'Unknown command should reject');
     } catch (err) {
-      assert(err.message.includes('Unknown command'), 'Unknown command rejects with appropriate error message');
+      unknownErr = err;
     }
+    assert(unknownErr && unknownErr.message.includes('Unknown command'), 'Unknown command rejects with appropriate error message');
   }
 
   // Test 16: High-frequency concurrent burst testing (1,000 calls)
   {
-    console.log('    Spawning 1,000 concurrent mock IPC invocations...');
     const start = performance.now();
     const promises = [];
     for (let i = 0; i < 1000; i++) {
@@ -245,63 +328,54 @@ async function runTests() {
     }
     const results = await Promise.all(promises);
     const elapsed = performance.now() - start;
-    assert(results.length === 1000, 'All 1,000 concurrent invocations resolved successfully');
+    assert(results.length === 1000, 'All 1,000 concurrent Tauri bridge invocations resolved successfully');
     console.log(`    Burst result: 1,000 invokes completed in ${elapsed.toFixed(1)} ms (${(1000 / (elapsed / 1000)).toFixed(0)} req/sec)`);
   }
 
-  // Test 17: mockListen streaming and clean unlisten
+  // Test 17: Tauri event listen streaming and clean unlisten
   {
     let ticksReceived = 0;
-    const unlisten = await listen('telemetry://tick', (evt) => {
+    const unlisten = await listen('telemetry://tick', () => {
       ticksReceived++;
     });
 
-    // Wait 3.2 seconds (should receive ~2 ticks)
-    await new Promise(r => setTimeout(r, 3200));
-    assert(ticksReceived >= 1, `Streaming delivered ${ticksReceived} telemetry tick events`);
+    emitTauriEvent('telemetry://tick', { adapter: 'Wi-Fi', latency: 9.2, jitter: 1.1, loss: 0.0 });
+    emitTauriEvent('telemetry://tick', { adapter: 'Ethernet', latency: 21.0, jitter: 2.0, loss: 0.0 });
+    assert(ticksReceived === 2, `Streaming delivered ${ticksReceived} telemetry tick events`);
 
-    // Unlisten
     unlisten();
-    const countAtUnlisten = ticksReceived;
-    await new Promise(r => setTimeout(r, 2000));
-    assert(ticksReceived === countAtUnlisten, 'No further ticks delivered after unlisten() called');
+    emitTauriEvent('telemetry://tick', { adapter: 'Wi-Fi', latency: 10.0, jitter: 1.0, loss: 0.0 });
+    assert(ticksReceived === 2, 'No further ticks delivered after unlisten() called');
   }
 
-  // Test 18: SVG coordinate scaling with erratic feeds (Empirical Challenge M1 It2)
+  // Test 18: SVG coordinate scaling with erratic feeds
   console.log('\n====================================================');
-  console.log('5. ADVERSARIAL STRESS TESTING: SVG Coordinate Scaling with Erratic Feeds');
+  console.log('6. ADVERSARIAL STRESS TESTING: SVG Coordinate Scaling with Erratic Feeds');
   console.log('====================================================');
   {
-    // A: All-zero feed
     const pZero = generateSparklinePath([0, 0, 0]);
     assert(!pZero.includes('NaN') && !pZero.includes('Infinity'), 'All-zero feed produces valid SVG path');
     assert(pZero.startsWith('M 0') && pZero.includes('L 240'), 'All-zero feed covers full width');
 
-    // B: All-negative feed with zero range
     const pNeg = generateSparklinePath([-10, -10, -10]);
     assert(!pNeg.includes('NaN') && !pNeg.includes('Infinity'), 'Negative zero-range feed produces valid path');
 
-    // C: Extreme safe integers
     const pExtreme = generateSparklinePath([Number.MAX_SAFE_INTEGER, 0, Number.MIN_SAFE_INTEGER]);
     assert(!pExtreme.includes('NaN') && !pExtreme.includes('Infinity'), 'MAX_SAFE_INTEGER produces valid path');
 
-    // D: Mixed types and non-finites
-    const pMixed = generateSparklinePath([NaN, 10, Infinity, -Infinity, null, undefined, "20", 30]);
+    const pMixed = generateSparklinePath([NaN, 10, Infinity, -Infinity, null, undefined, '20', 30]);
     assert(!pMixed.includes('NaN') && !pMixed.includes('Infinity') && !pMixed.includes('undefined'), 'Mixed erratic types produce valid path');
 
-    // E: Zero dimensions
     const pZeroDim = generateSparklinePath([10, 20, 30], 0, 0);
     assert(!pZeroDim.includes('NaN') && !pZeroDim.includes('Infinity'), 'Zero width/height produces valid path');
 
-    // F: Large oscillating feed (500 points)
     const oscillating = Array.from({ length: 500 }, (_, i) => (i % 2 === 0 ? 0 : 1_000_000));
     const pOsc = generateSparklinePath(oscillating);
     assert(!pOsc.includes('NaN') && !pOsc.includes('Infinity'), '500-sample oscillating feed generates valid path');
 
-    // G: updateLivePerformanceChart with all-zero, all-negative, and all-NaN feeds
     let lineD = '';
     let areaD = '';
-    const mockSvg = {
+    const svgEl = {
       querySelector: (sel) => ({
         setAttribute: (k, v) => {
           if (sel === '.chart-line') lineD = v;
@@ -310,71 +384,19 @@ async function runTests() {
       })
     };
 
-    updateLivePerformanceChart(mockSvg, [0, 0, 0, 0]);
+    updateLivePerformanceChart(svgEl, [0, 0, 0, 0]);
     assert(!lineD.includes('NaN') && !areaD.includes('NaN'), 'Chart handles all-zero feed without NaN');
 
-    updateLivePerformanceChart(mockSvg, [-50, -50, -50]);
+    updateLivePerformanceChart(svgEl, [-50, -50, -50]);
     assert(!lineD.includes('NaN') && !areaD.includes('NaN'), 'Chart handles all-negative feed without NaN');
 
-    updateLivePerformanceChart(mockSvg, [NaN, Infinity, -Infinity, NaN]);
+    updateLivePerformanceChart(svgEl, [NaN, Infinity, -Infinity, NaN]);
     assert(!lineD.includes('NaN') && !areaD.includes('NaN'), 'Chart handles all-nonfinite feed without NaN');
-  }
-
-  // Test 19: Comprehensive Null and Undefined Argument Matrix
-  console.log('\n====================================================');
-  console.log('6. ADVERSARIAL STRESS TESTING: Comprehensive Null Argument Matrix');
-  console.log('====================================================');
-  {
-    const nullMatrix = [
-      ['get_network_adapters', null],
-      ['get_network_adapters', undefined],
-      ['get_live_metrics', null],
-      ['get_live_metrics', undefined],
-      ['evaluate_optimal_route', null],
-      ['evaluate_optimal_route', undefined],
-      ['evaluate_optimal_route', {}],
-      ['evaluate_optimal_route', { goal: null, optimization_goal: null }],
-      ['evaluate_optimal_route', { goal: undefined }],
-      ['apply_preferred_route', null],
-      ['apply_preferred_route', undefined],
-      ['apply_preferred_route', {}],
-      ['apply_preferred_route', { adapter_name: null, adapterName: null }],
-      ['set_gaming_lockdown', null],
-      ['set_gaming_lockdown', undefined],
-      ['set_gaming_lockdown', {}],
-      ['set_gaming_lockdown', { enabled: null, enable: null, allowed_executables: null, timeout_minutes: null, lease_minutes: null }],
-      ['set_gaming_lockdown', { enabled: false, timeout_minutes: 0, allowed_executables: [] }],
-      ['emergency_unlock', null],
-      ['emergency_unlock', undefined]
-    ];
-
-    for (const [cmd, arg] of nullMatrix) {
-      try {
-        const res = await invoke(cmd, arg);
-        assert(res !== undefined && res !== null, `invoke('${cmd}', ${JSON.stringify(arg)}) resolved valid response`);
-      } catch (err) {
-        findings.push({
-          severity: 'HIGH',
-          target: `invoke('${cmd}', ${JSON.stringify(arg)})`,
-          issue: `Failed with unexpected rejection: ${err.message}`
-        });
-        assert(false, `invoke('${cmd}', ${JSON.stringify(arg)}) rejected: ${err.message}`);
-      }
-    }
-
-    // Verify non-streaming listen unlisten safety
-    const unlistenOther = await listen('custom://event', () => {});
-    assert(typeof unlistenOther === 'function', 'Non-streaming listen returns valid function');
-    unlistenOther();
-    assert(true, 'Calling unlisten on non-streaming subscription does not throw');
   }
 
   console.log('\n====================================================');
   console.log(`SUMMARY: ${passed} assertions passed, ${failed} failed.`);
   console.log(`EMPIRICAL FINDINGS IDENTIFIED: ${findings.length}`);
-  findings.forEach((f, i) => {
-    console.log(`  [Finding ${i + 1}] [${f.severity}] ${f.target}: ${f.issue}`);
-  });
   console.log('====================================================');
 }
 

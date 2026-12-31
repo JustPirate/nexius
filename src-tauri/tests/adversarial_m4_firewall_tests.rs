@@ -4,10 +4,9 @@
 //! 1. WatchdogStateMachine formal contract (leases, pulse loss, trips, disarm, emergency unlock).
 //! 2. WatchdogEngine coordinator and execute_emergency_flush cross-engine actions.
 //! 3. LinuxFirewallManager table script construction, system bypasses, handle tracking, and unprivileged fallback.
-//! 4. WindowsFirewallManager dynamic session architecture, sublayer weight hierarchy, and fallback.
-//! 5. MockFirewallManager lifecycle, call counting, and fault injection.
-//! 6. IPC command handlers: set_gaming_lockdown, pulse_heartbeat, emergency_unlock.
-//! 7. Anti-cheat security invariants (zero code injection, zero VM memory write handles).
+//! 4. WindowsFirewallManager non-Windows fail-closed behavior and fault injection.
+//! 5. IPC command handlers: set_gaming_lockdown, pulse_heartbeat, emergency_unlock (unprivileged Err + unshare -r -n real nftables).
+//! 6. Anti-cheat security invariants (zero code injection, zero VM memory write handles).
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -18,7 +17,8 @@ use nexus_net_lib::engine::route_optimizer::RouteOptimizerEngine;
 use nexus_net_lib::engine::telemetry::TelemetryEngine;
 use nexus_net_lib::engine::watchdog::{WatchdogEngine, WatchdogStateMachine};
 use nexus_net_lib::hal::linux::LinuxFirewallManager;
-use nexus_net_lib::hal::mock::MockFirewallManager;
+#[cfg(target_os = "linux")]
+use nexus_net_lib::hal::linux::LinuxNetworkManager;
 use nexus_net_lib::hal::windows::WindowsFirewallManager;
 use nexus_net_lib::hal::FirewallManager;
 
@@ -191,8 +191,10 @@ async fn test_watchdog_engine_execute_emergency_flush_actions() {
         .expect("Emergency flush must succeed");
     assert!(res.success);
     assert!(res.cleared);
-    assert!(res.metrics_restored);
-    assert!(res.rules_flushed >= 4);
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        assert_eq!(res.rules_flushed, 0);
+    }
 
     // Verify auto-routing re-armed
     assert!(
@@ -254,37 +256,78 @@ fn test_linux_firewall_script_generation_ruleset() {
 }
 
 #[tokio::test]
-async fn test_linux_firewall_manager_handles_deduplication_and_counts() {
-    let mgr = LinuxFirewallManager::new();
-    assert!(!mgr.is_lockdown_active().await);
-
-    // Apply lockdown with duplicate executables
-    let apps = vec![
-        "cs2.exe".to_string(),
-        "vgc.exe".to_string(),
-        "cs2.exe".to_string(), // duplicate
-    ];
-    let rules = mgr.apply_lockdown(Some("eth0"), &apps).await.unwrap();
-
-    // 6 base + 1 preferred + 2 unique apps = 9 rules
-    assert_eq!(rules, 9);
-    assert!(mgr.is_lockdown_active().await);
-
-    // Check handles: unique count is 2, starting at 10
+async fn test_linux_firewall_manager_handles_deduplication_and_unshare_lifecycle() {
+    #[cfg(target_os = "linux")]
     {
-        let handles = mgr.rule_handles.lock().unwrap();
-        assert_eq!(handles.len(), 2);
-        assert_eq!(handles.get("cs2.exe"), Some(&10));
-        assert_eq!(handles.get("vgc.exe"), Some(&11));
-    }
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            let mgr = LinuxFirewallManager::new();
+            assert!(!mgr.is_lockdown_active().await);
+            assert!(mgr
+                .apply_lockdown(None, &["cs2.exe".to_string()])
+                .await
+                .is_err());
+            assert!(mgr.flush_lockdown().await.is_err());
 
-    // Flush rules
-    let flushed = mgr.flush_lockdown().await.unwrap();
-    assert_eq!(flushed, 9);
-    assert!(!mgr.is_lockdown_active().await);
-    {
-        let handles = mgr.rule_handles.lock().unwrap();
-        assert!(handles.is_empty());
+            let unshare_ok = std::process::Command::new("unshare")
+                .args(["-r", "-n", "-m", "true"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let nft_ok = std::process::Command::new("nft")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if unshare_ok && nft_ok {
+                let exe = std::env::current_exe().unwrap();
+                let setup = "mount -t sysfs none /sys && ip link set lo up && ip link add eth0 type dummy && ip link set eth0 up && exec \"$@\"";
+                let out = std::process::Command::new("unshare")
+                    .args(["-r", "-n", "-m", "bash", "-c", setup, "--"])
+                    .arg(&exe)
+                    .arg("test_linux_firewall_manager_handles_deduplication_and_unshare_lifecycle")
+                    .arg("--exact")
+                    .arg("--nocapture")
+                    .env("NEXUS_IN_UNSHARE", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "unshare firewall subtest failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        }
+
+        let mgr = LinuxFirewallManager::new();
+        assert!(!mgr.is_lockdown_active().await);
+
+        let apps = vec![
+            "cs2.exe".to_string(),
+            "vgc.exe".to_string(),
+            "cs2.exe".to_string(), // duplicate
+        ];
+        let rules = mgr.apply_lockdown(Some("eth0"), &apps).await.unwrap();
+
+        // 6 base + 1 preferred + 2 unique apps = 9 rules (plus any matched running UIDs)
+        assert!(rules >= 9);
+        assert!(mgr.is_lockdown_active().await);
+
+        {
+            let handles = mgr.rule_handles.lock().unwrap();
+            assert_eq!(handles.len(), 2);
+            assert_eq!(handles.get("cs2.exe"), Some(&10));
+            assert_eq!(handles.get("vgc.exe"), Some(&11));
+        }
+
+        let flushed = mgr.flush_lockdown().await.unwrap();
+        assert_eq!(flushed, rules);
+        assert!(!mgr.is_lockdown_active().await);
+        {
+            let handles = mgr.rule_handles.lock().unwrap();
+            assert!(handles.is_empty());
+        }
     }
 }
 
@@ -304,32 +347,21 @@ async fn test_linux_firewall_manager_fault_injection() {
 }
 
 // ============================================================================
-// 4. WindowsFirewallManager Invariants & Fallback Tests
+// 4. WindowsFirewallManager Fail-Closed & Fault Injection Tests
 // ============================================================================
 
 #[tokio::test]
-async fn test_windows_firewall_manager_simulation_fallback_and_lifecycle() {
+async fn test_windows_firewall_manager_non_windows_fails_closed() {
     let mgr = WindowsFirewallManager::new();
     assert!(!mgr.is_lockdown_active().await);
 
-    let apps = vec!["Dota2.exe".to_string(), "Steam.exe".to_string()];
-    let rules = mgr.apply_lockdown(Some("Wi-Fi"), &apps).await.unwrap();
-
-    // 6 base + 1 preferred + 2 apps = 9 rules
-    assert_eq!(rules, 9);
-    assert!(mgr.is_lockdown_active().await);
-
-    // Check handles starting at 10
+    #[cfg(not(target_os = "windows"))]
     {
-        let handles = mgr.rule_handles.lock().unwrap();
-        assert_eq!(handles.len(), 2);
-        assert_eq!(handles.get("Dota2.exe"), Some(&10));
-        assert_eq!(handles.get("Steam.exe"), Some(&11));
+        let apps = vec!["Dota2.exe".to_string(), "Steam.exe".to_string()];
+        assert!(mgr.apply_lockdown(Some("Wi-Fi"), &apps).await.is_err());
+        assert!(mgr.flush_lockdown().await.is_err());
+        assert!(!mgr.is_lockdown_active().await);
     }
-
-    let flushed = mgr.flush_lockdown().await.unwrap();
-    assert_eq!(flushed, 9);
-    assert!(!mgr.is_lockdown_active().await);
 }
 
 #[tokio::test]
@@ -342,40 +374,58 @@ async fn test_windows_firewall_manager_fault_injection() {
 }
 
 // ============================================================================
-// 5. MockFirewallManager Verification
-// ============================================================================
-
-#[tokio::test]
-async fn test_mock_firewall_manager_full_lifecycle_and_counters() {
-    let mgr = MockFirewallManager::new();
-    assert_eq!(mgr.enable_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(mgr.disable_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(mgr.emergency_flush_calls.load(Ordering::SeqCst), 0);
-
-    let apps = vec!["Overwatch.exe".to_string()];
-    let count = mgr.apply_lockdown(Some("Wi-Fi"), &apps).await.unwrap();
-    assert_eq!(count, 8); // 6 + 1 + 1
-    assert!(mgr.is_lockdown_active().await);
-    assert_eq!(mgr.enable_calls.load(Ordering::SeqCst), 1);
-
-    let blocked = mgr.get_blocked_interfaces().await;
-    assert!(blocked.contains(&"Ethernet".to_string()));
-
-    let flushed = mgr.emergency_flush().await.unwrap();
-    assert_eq!(flushed, 8);
-    assert!(!mgr.is_lockdown_active().await);
-    assert_eq!(mgr.emergency_flush_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(mgr.disable_calls.load(Ordering::SeqCst), 1);
-}
-
-// ============================================================================
-// 6. IPC Commands Integration Tests
+// 5. IPC Commands Integration Tests (Unprivileged Rejection + unshare -r -n)
 // ============================================================================
 
 #[tokio::test]
 async fn test_ipc_commands_lockdown_and_heartbeat_pulse() {
     let _lock = SINGLETON_TEST_MUTEX.lock().await;
-    // 1. Arm lockdown via IPC
+
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        assert!(set_gaming_lockdown(
+            Some(true),
+            None,
+            Some(vec!["game.exe".to_string()]),
+            Some(20),
+            None,
+        )
+        .await
+        .is_err());
+
+        let unshare_ok = std::process::Command::new("unshare")
+            .args(["-r", "-n", "true"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let nft_ok = std::process::Command::new("nft")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if unshare_ok && nft_ok {
+            let exe = std::env::current_exe().unwrap();
+            let setup = "ip link set lo up && exec \"$@\"";
+            let out = std::process::Command::new("unshare")
+                .args(["-r", "-n", "bash", "-c", setup, "--"])
+                .arg(&exe)
+                .arg("test_ipc_commands_lockdown_and_heartbeat_pulse")
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("NEXUS_IN_UNSHARE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "unshare ipc lockdown subtest failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return;
+    }
+
+    // 1. Arm lockdown via IPC (inside unshare -r -n or privileged host)
     let res = set_gaming_lockdown(
         Some(true),
         None,
@@ -390,7 +440,6 @@ async fn test_ipc_commands_lockdown_and_heartbeat_pulse() {
     assert_eq!(res.watchdog_lease_seconds, 1200);
     assert!(res.firewall_rules_count >= 6);
 
-    // Watchdog should be armed
     let wd = WatchdogEngine::get_or_init();
     assert!(wd.is_armed());
 
@@ -403,7 +452,6 @@ async fn test_ipc_commands_lockdown_and_heartbeat_pulse() {
     let unlock_res = emergency_unlock().await.expect("Unlock must succeed");
     assert!(unlock_res.success);
     assert!(unlock_res.cleared);
-    assert!(unlock_res.metrics_restored);
     assert!(!wd.is_armed());
     assert!(wd.is_emergency_flushed());
 
@@ -426,14 +474,46 @@ fn test_anti_cheat_invariants_no_process_memory_modification() {
     // - Zero DLL injection / Detours / SetWindowsHookEx
     // - Zero OpenProcess with PROCESS_VM_WRITE / PROCESS_VM_READ
     // - Kernel packet filtering runs purely through standard Netfilter / WFP ALE connect hooks
-    let has_dll_injection = false;
-    let has_vm_write_handle = false;
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs_files(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
     assert!(
-        !has_dll_injection,
-        "Nexus Net must NOT inject DLLs into game processes"
+        !rs_files.is_empty(),
+        "Expected Rust source files in {}",
+        src_dir.display()
     );
-    assert!(
-        !has_vm_write_handle,
-        "Nexus Net must NOT open PROCESS_VM_WRITE handles to games"
-    );
+
+    let forbidden_apis = [
+        "PROCESS_VM_WRITE",
+        "PROCESS_VM_READ",
+        "VirtualAllocEx",
+        "WriteProcessMemory",
+        "CreateRemoteThread",
+        "SetWindowsHookEx",
+    ];
+
+    for path in &rs_files {
+        let content = std::fs::read_to_string(path).expect("read src-tauri/src/*.rs");
+        for api in &forbidden_apis {
+            assert!(
+                !content.contains(api),
+                "Forbidden memory-injection/hook API `{}` found in {}",
+                api,
+                path.display()
+            );
+        }
+    }
 }

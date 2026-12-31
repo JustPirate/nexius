@@ -3,12 +3,9 @@
  */
 
 export const settingItems = [
-  ['autoDetect', 'Detect games automatically', 'Suggest profiles when a known game starts.'],
-  ['localAI', 'Local-first optimization', 'Keep optimization decisions on this computer.'],
-  ['startup', 'Launch at system startup', 'Start the background service automatically.'],
-  ['adaptiveProbes', 'Adaptive network probes', 'Use light measurements while idle and fast ticks during gaming.'],
-  ['anonymize', 'Privacy-conscious telemetry', 'Keep sample data local and avoid payload inspection.'],
-  ['notifications', 'Desktop notifications', 'Show session and route switch notifications.']
+  ['autoDetect', 'Detect games automatically', 'Monitor running processes and suggest profiles when a known game starts.'],
+  ['adaptiveProbes', 'Adaptive network probes', 'Use lighter measurements while idle and fast ticks during active gaming sessions.'],
+  ['notifications', 'Desktop notifications', 'Show session, watchdog, and route switch notifications.']
 ];
 
 export function render(state) {
@@ -29,7 +26,7 @@ export function render(state) {
         <div class="panel-header">
           <div>
             <h2>General</h2>
-            <div class="panel-sub">App behavior and optimization preferences</div>
+            <div class="panel-sub">Backend-wired behavior and telemetry preferences</div>
           </div>
         </div>
         ${settingItems.map(([key, title, desc]) => `
@@ -41,13 +38,13 @@ export function render(state) {
             <input class="toggle" type="checkbox" data-setting="${key}" ${state.settings[key] ? 'checked' : ''} aria-label="${title}">
           </label>
         `).join('')}
-        <div class="page-footnote">Preferences take effect immediately and apply across desktop runtime sessions.</div>
+        <div class="page-footnote">Preferences are persisted to local AppConfig and applied across desktop runtime sessions.</div>
       </section>
 
       <section class="page-panel">
         <div class="panel-header">
           <div>
-            <h2>System & recovery</h2>
+            <h2>System &amp; recovery</h2>
             <div class="panel-sub">Fail-safe configuration</div>
           </div>
         </div>

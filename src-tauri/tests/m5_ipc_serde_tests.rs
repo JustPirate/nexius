@@ -28,10 +28,40 @@ use std::collections::HashMap;
 
 #[test]
 fn test_m5_serde_adapter_info_protocol_and_project_schemas() {
-    let mock_adapters = AdapterInfo::mock_adapters();
-    assert_eq!(mock_adapters.len(), 3);
+    let fixture_adapters = vec![
+        AdapterInfo {
+            id: "eth0".to_string(),
+            name: "Ethernet".to_string(),
+            display_name: "Intel(R) Ethernet Controller I225-V".to_string(),
+            ip_addresses: vec!["192.0.2.10".to_string()],
+            gateway: Some("192.0.2.1".to_string()),
+            is_up: true,
+            is_wireless: false,
+            link_speed_mbps: 1000,
+            current_metric: 25,
+            adapter_type: Some("Ethernet".to_string()),
+            ip_address: Some("192.0.2.10".to_string()),
+            is_active: Some(true),
+            is_default: Some(true),
+        },
+        AdapterInfo {
+            id: "wlan0".to_string(),
+            name: "Wi-Fi".to_string(),
+            display_name: "Intel(R) Wi-Fi 6E AX211".to_string(),
+            ip_addresses: vec!["192.0.2.11".to_string()],
+            gateway: Some("192.0.2.1".to_string()),
+            is_up: true,
+            is_wireless: true,
+            link_speed_mbps: 512,
+            current_metric: 35,
+            adapter_type: Some("Wi-Fi".to_string()),
+            ip_address: Some("192.0.2.11".to_string()),
+            is_active: Some(true),
+            is_default: Some(false),
+        },
+    ];
 
-    for adapter in &mock_adapters {
+    for adapter in &fixture_adapters {
         let json_str = serde_json::to_string(adapter).expect("Serialize AdapterInfo");
         let parsed: AdapterInfo = serde_json::from_str(&json_str).expect("Deserialize AdapterInfo");
         assert_eq!(adapter, &parsed);
@@ -75,8 +105,32 @@ fn test_m5_serde_adapter_info_protocol_and_project_schemas() {
 
 #[test]
 fn test_m5_serde_telemetry_metric_hashmap_roundtrip() {
-    let metrics = TelemetryMetric::mock_metrics();
-    assert_eq!(metrics.len(), 3);
+    let mut metrics = HashMap::new();
+    metrics.insert(
+        "Wi-Fi".to_string(),
+        TelemetryMetric {
+            latency_ms: 9.2,
+            jitter_ms: 1.1,
+            packet_loss_pct: 0.0,
+            bytes_rx_sec: 67_108_864,
+            bytes_tx_sec: 19_398_656,
+            throughput_mbps: Some(512.0),
+            last_updated: Some(1_735_689_600),
+        },
+    );
+    metrics.insert(
+        "Ethernet".to_string(),
+        TelemetryMetric {
+            latency_ms: 21.0,
+            jitter_ms: 2.4,
+            packet_loss_pct: 0.0,
+            bytes_rx_sec: 131_072_000,
+            bytes_tx_sec: 131_072_000,
+            throughput_mbps: Some(1000.0),
+            last_updated: Some(1_735_689_600),
+        },
+    );
+    assert_eq!(metrics.len(), 2);
 
     let json_str = serde_json::to_string(&metrics).expect("Serialize TelemetryMetric map");
     let parsed: HashMap<String, TelemetryMetric> =
@@ -89,7 +143,7 @@ fn test_m5_serde_telemetry_metric_hashmap_roundtrip() {
     assert_eq!(wifi.jitter_ms, 1.1);
     assert_eq!(wifi.packet_loss_pct, 0.0);
     assert_eq!(wifi.throughput_mbps, Some(512.0));
-    assert_eq!(wifi.last_updated, Some(1793235600));
+    assert_eq!(wifi.last_updated, Some(1_735_689_600));
 }
 
 #[test]
@@ -226,7 +280,7 @@ fn test_m5_serde_push_event_telemetry_tick() {
         jitter: 1.8,
         loss: 0.0,
         throughput: Some(1000.0),
-        timestamp: Some(1793235600000),
+        timestamp: Some(1_735_689_600_000),
     };
 
     let json_str = serde_json::to_string(&tick).expect("Serialize TelemetryTickEvent");

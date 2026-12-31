@@ -1,9 +1,7 @@
-use crate::engine::route_optimizer::{evaluate_candidate_routes, generate_candidate_rationale};
-
+use crate::engine::route_optimizer::evaluate_candidate_routes;
 use crate::engine::{RouteOptimizerEngine, TelemetryEngine};
-use crate::hal::get_network_manager;
-use crate::models::{OptimizationResult, RouteApplyResult, RouteGoal, RouteRanking, RouteScore};
-use std::collections::HashMap;
+use crate::hal::{get_network_manager, NetworkManager};
+use crate::models::{OptimizationResult, RouteApplyResult, RouteGoal};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn evaluate_optimal_route(
@@ -19,153 +17,88 @@ pub async fn evaluate_optimal_route(
     let opt_engine = RouteOptimizerEngine::get_or_init();
     opt_engine.set_goal(route_goal).await;
 
-    // 1. Attempt live evaluation if TelemetryEngine has discovered physical adapters
-    if let Some(engine) = TelemetryEngine::global() {
-        let live_adapters = engine.get_adapters().await;
-        if !live_adapters.is_empty() {
-            let live_metrics = engine.get_live_metrics().await;
-            let active_name = opt_engine.get_active_adapter().await;
-            return Ok(evaluate_candidate_routes(
-                route_goal,
-                &live_adapters,
-                &live_metrics,
-                Some(&active_name),
-            ));
-        }
+    let engine = TelemetryEngine::get_or_init();
+    let mut live_adapters = engine.get_adapters().await;
+    if live_adapters.is_empty() {
+        live_adapters = engine.refresh_adapters().await?;
+    }
+    if live_adapters.is_empty() {
+        return Err("No physical network adapters detected".to_string());
     }
 
-    // 2. Fallback to baseline mock candidates (guarantees exact compatibility with unit tests)
-    struct Candidate {
-        name: &'static str,
-        latency_score: u32,
-        stability_score: u32,
-        throughput_score: u32,
-        rtt: f64,
-        jitter: f64,
-        loss: f64,
-        speed: u64,
-    }
-
-    let candidates = [
-        Candidate {
-            name: "Wi-Fi",
-            latency_score: 96,
-            stability_score: 98,
-            throughput_score: 51,
-            rtt: 9.2,
-            jitter: 1.1,
-            loss: 0.0,
-            speed: 512,
-        },
-        Candidate {
-            name: "Ethernet",
-            latency_score: 75,
-            stability_score: 90,
-            throughput_score: 100,
-            rtt: 21.0,
-            jitter: 2.4,
-            loss: 0.0,
-            speed: 1000,
-        },
-        Candidate {
-            name: "USB tethering",
-            latency_score: 62,
-            stability_score: 76,
-            throughput_score: 31,
-            rtt: 28.0,
-            jitter: 4.8,
-            loss: 0.0,
-            speed: 312,
-        },
-    ];
-
-    let mut rankings = Vec::new();
-    let mut scores = HashMap::new();
-    let mut rationales = HashMap::new();
-
-    for c in &candidates {
-        let composite = match route_goal {
-            RouteGoal::Latency | RouteGoal::LowestLatency => c.latency_score,
-            RouteGoal::Balanced => {
-                let s = (0.55 * c.latency_score as f64)
-                    + (0.30 * c.stability_score as f64)
-                    + (0.15 * c.throughput_score as f64);
-                s.round() as u32
-            }
-            RouteGoal::Throughput => c.throughput_score,
-            RouteGoal::Stability => c.stability_score,
-        };
-
-        rankings.push(RouteRanking {
-            name: c.name.to_string(),
-            score: composite,
-            latency_score: c.latency_score,
-            stability_score: c.stability_score,
-            throughput_score: c.throughput_score,
-        });
-
-        scores.insert(
-            c.name.to_string(),
-            RouteScore {
-                composite,
-                latency_score: c.latency_score,
-                stability_score: c.stability_score,
-                throughput_score: c.throughput_score,
-            },
-        );
-
-        let rationale = generate_candidate_rationale(
-            c.name, route_goal, composite, c.rtt, c.jitter, c.loss, c.speed,
-        );
-        rationales.insert(c.name.to_string(), rationale);
-    }
-
-    rankings.sort_by_key(|b| std::cmp::Reverse(b.score));
-    let winner = rankings.first().cloned().unwrap();
-    let current_adapter = "Ethernet".to_string();
-    let should_switch = winner.name != current_adapter;
-
-    let explanation = match route_goal {
-        RouteGoal::Throughput => {
-            if winner.name == "Ethernet" {
-                "Ethernet has the highest sample throughput at 1 Gbps. This favors downloads and high-throughput tasks over minimum ping.".to_string()
-            } else {
-                format!(
-                    "{} has the highest sample throughput at {} Mbps.",
-                    winner.name,
-                    winner.throughput_score * 10
-                )
-            }
-        }
-        RouteGoal::Stability => {
-            format!(
-                "{} has the best sample stability score from jitter and packet-loss measurements.",
-                winner.name
-            )
-        }
-        RouteGoal::Balanced => {
-            format!(
-                "{} scores highest when latency, stability and throughput are combined with the current balanced weights.",
-                winner.name
-            )
-        }
-        _ => {
-            format!(
-                "{} has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter and 0.0% sample loss.",
-                winner.name
-            )
-        }
+    let live_metrics = engine.get_live_metrics().await;
+    let active_name = opt_engine.get_active_adapter().await;
+    let active_arg = if active_name.is_empty() {
+        None
+    } else {
+        Some(active_name.as_str())
     };
 
-    Ok(OptimizationResult {
-        recommended_adapter: winner.name,
-        explanation,
-        rankings,
-        current_adapter,
-        confidence_score: winner.score,
-        scores,
-        rationales,
-        should_switch,
+    Ok(evaluate_candidate_routes(
+        route_goal,
+        &live_adapters,
+        &live_metrics,
+        active_arg,
+    ))
+}
+
+async fn apply_preferred_route_with_manager(
+    net_mgr: &dyn NetworkManager,
+    adapter_name: String,
+    manual_override: Option<bool>,
+) -> Result<RouteApplyResult, String> {
+    // 1. Discover active adapters first to capture baseline metrics and resolve gateways/ifnames
+    let adapters = net_mgr.enumerate_adapters().await?;
+    let resolved = adapters
+        .iter()
+        .find(|a| a.name == adapter_name || a.id == adapter_name);
+    let target_name = resolved
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| adapter_name.clone());
+    let target_id = resolved
+        .map(|a| a.id.clone())
+        .unwrap_or_else(|| adapter_name.clone());
+
+    // 2. Assign preferred adapter priority metric 5
+    let preferred_metric = 5;
+    net_mgr
+        .set_interface_metric(&target_name, preferred_metric)
+        .await?;
+
+    // 3. Escalate secondary metrics (25, 35, 45...) on remaining active adapters
+    let mut secondary_metric = 25u32;
+    for ad in adapters {
+        if ad.name != target_name && ad.id != target_id && ad.is_up {
+            let _ = net_mgr
+                .set_interface_metric(&ad.name, secondary_metric)
+                .await;
+            secondary_metric = secondary_metric.saturating_add(10);
+        }
+    }
+
+    // 4. Update RouteOptimizerEngine
+    let opt = RouteOptimizerEngine::get_or_init();
+    if manual_override.unwrap_or(false) {
+        opt.set_auto_routing(false);
+    }
+    opt.notify_manual_switch(
+        &target_name,
+        "Manual user selection via route optimizer".to_string(),
+    )
+    .await;
+
+    let message = format!(
+        "Active preferred route updated: {} assigned metric {}",
+        target_name, preferred_metric
+    );
+
+    Ok(RouteApplyResult {
+        success: true,
+        active_preferred: target_name.clone(),
+        metric_assigned: preferred_metric,
+        adapter_name: target_name,
+        assigned_metric: preferred_metric,
+        message,
     })
 }
 
@@ -175,49 +108,98 @@ pub async fn apply_preferred_route(
     manual_override: Option<bool>,
 ) -> Result<RouteApplyResult, String> {
     let net_mgr = get_network_manager();
+    apply_preferred_route_with_manager(net_mgr.as_ref(), adapter_name, manual_override).await
+}
 
-    // 1. Discover active adapters first to capture baseline metrics and resolve gateways/ifnames
-    let adapters = net_mgr.enumerate_adapters().await.unwrap_or_default();
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_auto_routing(enabled: bool) -> Result<bool, String> {
+    let opt = RouteOptimizerEngine::get_or_init();
+    opt.set_auto_routing(enabled);
+    Ok(opt.is_auto_routing())
+}
 
-    // 2. Assign preferred adapter priority metric 5
-    let preferred_metric = 5;
-    net_mgr
-        .set_interface_metric(&adapter_name, preferred_metric)
-        .await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AdapterInfo;
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
-    // 3. Escalate secondary metrics (25, 35, 45...) on remaining active adapters
-    let mut secondary_metric = 25u32;
-    for ad in adapters {
-        if ad.name != adapter_name && ad.is_up {
-            let _ = net_mgr
-                .set_interface_metric(&ad.name, secondary_metric)
-                .await;
-            secondary_metric = secondary_metric.saturating_add(10);
+    struct RecordingRouteNetworkManager {
+        adapters: Vec<AdapterInfo>,
+        metrics: Mutex<HashMap<String, u32>>,
+    }
+
+    #[async_trait]
+    impl NetworkManager for RecordingRouteNetworkManager {
+        async fn enumerate_adapters(&self) -> Result<Vec<AdapterInfo>, String> {
+            Ok(self.adapters.clone())
+        }
+
+        async fn set_interface_metric(
+            &self,
+            adapter_name: &str,
+            metric: u32,
+        ) -> Result<(), String> {
+            let mut guard = self.metrics.lock().unwrap();
+            guard.insert(adapter_name.to_string(), metric);
+            Ok(())
+        }
+
+        async fn restore_default_metrics(&self) -> Result<(), String> {
+            Ok(())
         }
     }
 
-    // 3. Update RouteOptimizerEngine
-    let opt = RouteOptimizerEngine::get_or_init();
-    if manual_override.unwrap_or(false) {
-        opt.set_auto_routing(false);
+    #[tokio::test]
+    async fn test_apply_preferred_route_by_adapter_id_does_not_demote_target() {
+        let recorder = RecordingRouteNetworkManager {
+            adapters: vec![
+                AdapterInfo {
+                    id: "eth0".to_string(),
+                    name: "Ethernet".to_string(),
+                    display_name: "Ethernet".to_string(),
+                    ip_addresses: vec!["192.168.1.10".to_string()],
+                    gateway: Some("192.168.1.1".to_string()),
+                    is_up: true,
+                    is_wireless: false,
+                    link_speed_mbps: 1000,
+                    current_metric: 20,
+                    adapter_type: Some("Ethernet".to_string()),
+                    ip_address: Some("192.168.1.10".to_string()),
+                    is_active: Some(true),
+                    is_default: Some(true),
+                },
+                AdapterInfo {
+                    id: "wlan0".to_string(),
+                    name: "Wi-Fi".to_string(),
+                    display_name: "Wi-Fi".to_string(),
+                    ip_addresses: vec!["192.168.1.11".to_string()],
+                    gateway: Some("192.168.1.1".to_string()),
+                    is_up: true,
+                    is_wireless: true,
+                    link_speed_mbps: 500,
+                    current_metric: 35,
+                    adapter_type: Some("Wi-Fi".to_string()),
+                    ip_address: Some("192.168.1.11".to_string()),
+                    is_active: Some(true),
+                    is_default: Some(false),
+                },
+            ],
+            metrics: Mutex::new(HashMap::new()),
+        };
+
+        let result = apply_preferred_route_with_manager(&recorder, "eth0".to_string(), Some(false))
+            .await
+            .expect("apply_preferred_route_with_manager should succeed");
+
+        assert_eq!(result.active_preferred, "Ethernet");
+        assert_eq!(result.adapter_name, "Ethernet");
+        assert_eq!(result.metric_assigned, 5);
+
+        let metrics = recorder.metrics.lock().unwrap();
+        assert_eq!(metrics.get("Ethernet"), Some(&5));
+        assert_eq!(metrics.get("Wi-Fi"), Some(&25));
     }
-    opt.notify_manual_switch(
-        &adapter_name,
-        "Manual user selection via route optimizer".to_string(),
-    )
-    .await;
-
-    let message = format!(
-        "Active preferred route updated: {} assigned metric {}",
-        adapter_name, preferred_metric
-    );
-
-    Ok(RouteApplyResult {
-        success: true,
-        active_preferred: adapter_name.clone(),
-        metric_assigned: preferred_metric,
-        adapter_name,
-        assigned_metric: preferred_metric,
-        message,
-    })
 }

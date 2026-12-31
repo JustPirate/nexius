@@ -90,7 +90,11 @@ fn test_prober_rfc1035_rfc6891_wire_format_deep_inspection() {
         // 7. EDNS0 OPT RR: Name=0x00, Type=41 (0x0029), Payload=4096 (0x1000)
         assert_eq!(pkt[32], 0x00, "OPT RR Name must be root domain (0x00)");
         assert_eq!(&pkt[33..35], &[0x00, 0x29], "OPT Type must be 41 (0x0029)");
-        assert_eq!(&pkt[35..37], &[0x10, 0x00], "OPT Payload must be 4096 (0x1000)");
+        assert_eq!(
+            &pkt[35..37],
+            &[0x10, 0x00],
+            "OPT Payload must be 4096 (0x1000)"
+        );
 
         // 8. Remaining bytes must be zero padding
         assert_eq!(
@@ -122,7 +126,10 @@ async fn test_prober_corrupted_payload_truncation_under_12_bytes() {
         server.send_to(&[0xFF], peer).await.unwrap();
 
         // 3. Send 5-byte datagram
-        server.send_to(&[0x12, 0x34, 0x56, 0x78, 0x9A], peer).await.unwrap();
+        server
+            .send_to(&[0x12, 0x34, 0x56, 0x78, 0x9A], peer)
+            .await
+            .unwrap();
 
         // 4. Send 11-byte datagram (just 1 byte short of 12-byte DNS header)
         let truncated_11 = [0xAA; 11];
@@ -584,9 +591,9 @@ async fn test_concurrent_probers_no_interference() {
 async fn test_telemetry_engine_multi_adapter_rolling_concurrency() {
     let engine = TelemetryEngine::get_or_init();
 
-    // Concurrently record samples for 3 simulated adapters
+    // Concurrently record samples for 3 test adapter keys
     let mut tasks = Vec::new();
-    for adapter in &["Simulated-Eth", "Simulated-WiFi", "Simulated-Cellular"] {
+    for adapter in &["Test-Eth", "Test-WiFi", "Test-Cellular"] {
         let adapter_name = adapter.to_string();
         let e = engine.clone();
         tasks.push(tokio::spawn(async move {
@@ -609,17 +616,16 @@ async fn test_telemetry_engine_multi_adapter_rolling_concurrency() {
     }
 
     let metrics = engine.get_live_metrics().await;
-    assert!(metrics.contains_key("Simulated-Eth"));
-    assert!(metrics.contains_key("Simulated-WiFi"));
-    assert!(metrics.contains_key("Simulated-Cellular"));
+    assert!(metrics.contains_key("Test-Eth"));
+    assert!(metrics.contains_key("Test-WiFi"));
+    assert!(metrics.contains_key("Test-Cellular"));
 
-    for name in &["Simulated-Eth", "Simulated-WiFi", "Simulated-Cellular"] {
+    for name in &["Test-Eth", "Test-WiFi", "Test-Cellular"] {
         let m = metrics.get(*name).unwrap();
         assert!(m.latency_ms > 0.0);
         assert_eq!(m.packet_loss_pct, 0.0);
     }
 }
-
 
 #[test]
 fn test_query_id_u16_overflow_wraparound() {

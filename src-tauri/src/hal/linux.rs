@@ -1,23 +1,165 @@
-//! Linux Network Manager (Sysfs & Netlink)
+//! Linux Network, Firewall, Process, and Adapter Tuning HAL
 //!
-//! Enumerates physical network interfaces using Linux sysfs (`/sys/class/net/`):
-//! - Rejects virtual interfaces (Docker bridges, veth pairs, tunnels, WireGuard, loopback)
-//!   by verifying `/device` symlink existence and filtering `devices/virtual/`.
-//! - Detects wireless interfaces via `/phy80211` or `/wireless`.
-//! - Detects cellular/USB tethering via `/usb/` in the device bus path.
-//! - Reads link speed from `/sys/class/net/<iface>/speed` with fallback profiles.
-//! - Reads default routes and gateways from `/proc/net/route`.
+//! - `LinuxNetworkManager`: Sysfs (`/sys/class/net/`), `/proc/net/route`, `getifaddrs`,
+//!   `iw dev <iface> link` bitrate parsing, and `rtnetlink` `RTM_NEWROUTE` priority updates.
+//! - `LinuxFirewallManager`: Atomic `nftables` (`nft -f -`) egress lockdown with strict
+//!   interface/executable validation, UID socket rules (`meta skuid`), and fail-closed privilege checks.
+//! - `LinuxProcessWatcher`: `/proc/<pid>/{comm,cmdline,exe}` live process enumeration.
+//! - `LinuxAdapterTuner`: Sysfs + `ip link` + `iw` real adapter property inspection and tuning.
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::Ipv4Addr;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use super::{is_physical_interface_name, FirewallManager, NetworkManager};
-use crate::models::AdapterInfo;
+use super::{
+    get_network_manager, is_physical_interface_name, AdapterTuner, FirewallManager, NetworkManager,
+    ProcessWatcher,
+};
+use crate::models::{AdapterInfo, AdapterProperty, RunningProcess};
+
+/// Validates a Linux network interface name (<= 15 bytes, `[A-Za-z0-9_.-]`, no traversal).
+pub fn validate_interface_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 15 {
+        return Err(format!(
+            "Invalid network interface name '{}': must be 1..=15 characters",
+            name
+        ));
+    }
+    if name == "." || name == ".." || name.starts_with('.') || name.contains("..") {
+        return Err(format!(
+            "Invalid network interface name '{}': path-traversal sequences are disallowed",
+            name
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(format!(
+            "Invalid network interface name '{}': contains disallowed characters",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an executable name or path token for nftables script/process matching.
+fn validate_executable_token(app: &str) -> Result<(), String> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("Executable entry must be 1..=512 characters".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control() || matches!(c, '"' | '\'' | '{' | '}' | ';' | '#' | '$' | '`' | '\\')
+    }) {
+        return Err(format!(
+            "Executable entry '{}' contains disallowed control or shell/nft syntax characters",
+            app
+        ));
+    }
+    Ok(())
+}
+
+fn process_matches_executable(
+    proc_name: &str,
+    cmdline: &str,
+    exe_path: &str,
+    target: &str,
+) -> bool {
+    let target_lower = target.trim().to_lowercase();
+    if target_lower.is_empty() {
+        return false;
+    }
+    let target_base = Path::new(&target_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&target_lower);
+
+    let comm_lower = proc_name.trim().to_lowercase();
+    if comm_lower == target_lower || comm_lower == target_base {
+        return true;
+    }
+
+    if !exe_path.is_empty() {
+        let exe_lower = exe_path.to_lowercase();
+        let exe_base = Path::new(&exe_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&exe_lower);
+        if exe_lower == target_lower || exe_base == target_base {
+            return true;
+        }
+    }
+
+    if !cmdline.is_empty() {
+        if let Some(argv0) = cmdline.split_whitespace().next() {
+            let argv0_lower = argv0.to_lowercase();
+            let argv0_base = Path::new(&argv0_lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&argv0_lower);
+            if argv0_lower == target_lower || argv0_base == target_base {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Resolves UIDs of currently running processes whose comm, exe, or argv[0] matches `allowed_executables`.
+fn resolve_allowed_uids(allowed_executables: &[String]) -> Vec<u32> {
+    if allowed_executables.is_empty() {
+        return Vec::new();
+    }
+    let mut uids = BTreeSet::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    for entry in entries.flatten() {
+        let pid_str = entry.file_name().to_string_lossy().to_string();
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(meta) = fs::metadata(&proc_dir) else {
+            continue;
+        };
+        let comm = fs::read_to_string(proc_dir.join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cmdline = fs::read(proc_dir.join("cmdline"))
+            .map(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let exe_path = fs::read_link(proc_dir.join("exe"))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        if allowed_executables
+            .iter()
+            .any(|target| process_matches_executable(&comm, &cmdline, &exe_path, target))
+        {
+            uids.insert(meta.uid());
+        }
+    }
+
+    uids.into_iter().collect()
+}
 
 pub struct LinuxNetworkManager {
     pub metric_assignments: Mutex<HashMap<String, u32>>,
@@ -60,12 +202,16 @@ impl LinuxNetworkManager {
         false
     }
 
-    /// Executes Netlink RTM_NEWROUTE to set default route priority.
+    /// Executes Netlink RTM_NEWROUTE to set default route priority, then removes any stale
+    /// IPv4 default routes on the same output interface with a different priority.
     async fn apply_netlink_metric(
         ifindex: u32,
         gateway_ip: &str,
         metric: u32,
     ) -> Result<(), String> {
+        use futures_util::stream::TryStreamExt;
+        use netlink_packet_route::route::{RouteAttribute, RouteHeader, RouteMessage};
+
         let gw: Ipv4Addr = gateway_ip
             .parse()
             .map_err(|e| format!("Invalid gateway IP string '{}': {}", gateway_ip, e))?;
@@ -74,6 +220,7 @@ impl LinuxNetworkManager {
             .map_err(|e| format!("Failed to create Netlink connection: {}", e))?;
         tokio::spawn(conn);
 
+        // 1. Install/replace the new default route FIRST so connectivity is uninterrupted.
         let req = handle
             .route()
             .add()
@@ -88,30 +235,99 @@ impl LinuxNetworkManager {
             .await
             .map_err(|e| format!("Netlink execute RTM_NEWROUTE failed: {}", e))?;
 
+        // 2. Query existing IPv4 routes and delete any default route on this ifindex whose priority != metric.
+        let mut route_stream = handle.route().get(rtnetlink::IpVersion::V4).execute();
+        let mut stale_routes: Vec<RouteMessage> = Vec::new();
+
+        while let Some(route_msg) = route_stream
+            .try_next()
+            .await
+            .map_err(|e| format!("Netlink execute RTM_GETROUTE failed: {}", e))?
+        {
+            if route_msg.header.destination_prefix_length != 0 {
+                continue;
+            }
+            let table_id = route_msg
+                .attributes
+                .iter()
+                .find_map(|attr| match attr {
+                    RouteAttribute::Table(t) => Some(*t),
+                    _ => None,
+                })
+                .unwrap_or(route_msg.header.table as u32);
+            if table_id != RouteHeader::RT_TABLE_MAIN as u32 {
+                continue;
+            }
+
+            let matches_oif = route_msg
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == ifindex));
+            if !matches_oif {
+                continue;
+            }
+
+            let route_priority = route_msg
+                .attributes
+                .iter()
+                .find_map(|attr| match attr {
+                    RouteAttribute::Priority(p) => Some(*p),
+                    _ => None,
+                })
+                .unwrap_or(0);
+
+            if route_priority != metric {
+                stale_routes.push(route_msg);
+            }
+        }
+
+        for stale in stale_routes {
+            handle
+                .route()
+                .del(stale)
+                .execute()
+                .await
+                .map_err(|e| format!("Netlink execute RTM_DELROUTE failed: {}", e))?;
+        }
+
         Ok(())
     }
 
     /// Reads default routes from `/proc/net/route`.
     /// Returns map: `iface_name -> (gateway_ip_str, metric)`.
     pub fn parse_default_routes() -> HashMap<String, (String, u32)> {
-        let mut routes = HashMap::new();
         if let Ok(content) = fs::read_to_string("/proc/net/route") {
-            for line in content.lines().skip(1) {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                if fields.len() >= 8 {
-                    let iface = fields[0];
-                    let dest = fields[1];
-                    let gw_hex = fields[2];
-                    let flags = u32::from_str_radix(fields[3], 16).unwrap_or(0);
-                    let metric = fields[6].parse::<u32>().unwrap_or(0);
+            Self::parse_default_routes_from_str(&content)
+        } else {
+            HashMap::new()
+        }
+    }
 
-                    // Destination 00000000 with RTF_GATEWAY (0x0002)
-                    if dest == "00000000" && (flags & 0x0002) != 0 {
-                        if let Ok(gw_int) = u32::from_str_radix(gw_hex, 16) {
-                            // Little-endian hex in /proc/net/route to IPv4
-                            let ip = Ipv4Addr::from(gw_int.to_be());
-                            routes.insert(iface.to_string(), (ip.to_string(), metric));
-                        }
+    /// Parses `/proc/net/route` table contents, retaining the lowest-metric default route per interface.
+    pub fn parse_default_routes_from_str(content: &str) -> HashMap<String, (String, u32)> {
+        let mut routes: HashMap<String, (String, u32)> = HashMap::new();
+        for line in content.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 8 {
+                let iface = fields[0];
+                let dest = fields[1];
+                let gw_hex = fields[2];
+                let flags = u32::from_str_radix(fields[3], 16).unwrap_or(0);
+                let metric = fields[6].parse::<u32>().unwrap_or(0);
+
+                // Destination 00000000 with RTF_GATEWAY (0x0002)
+                if dest == "00000000" && (flags & 0x0002) != 0 {
+                    if let Ok(gw_int) = u32::from_str_radix(gw_hex, 16) {
+                        // Little-endian hex in /proc/net/route to IPv4
+                        let ip = Ipv4Addr::from(gw_int.to_be()).to_string();
+                        routes
+                            .entry(iface.to_string())
+                            .and_modify(|existing| {
+                                if existing.1 > metric {
+                                    *existing = (ip.clone(), metric);
+                                }
+                            })
+                            .or_insert((ip, metric));
                     }
                 }
             }
@@ -150,8 +366,9 @@ impl LinuxNetworkManager {
         iface_ips
     }
 
-    /// Resolves nominal link capacity in Mbps.
-    pub fn resolve_link_speed(ifname: &str, is_wireless: bool, is_cellular: bool) -> u64 {
+    /// Resolves real link speed in Mbps from `/sys/class/net/<iface>/speed` or `iw dev <iface> link`.
+    /// Returns `0` if the interface is down or speed cannot be determined.
+    pub fn resolve_link_speed(ifname: &str, is_wireless: bool, _is_cellular: bool) -> u64 {
         let speed_path = format!("/sys/class/net/{}/speed", ifname);
         if let Ok(content) = fs::read_to_string(&speed_path) {
             if let Ok(speed) = content.trim().parse::<i64>() {
@@ -161,30 +378,37 @@ impl LinuxNetworkManager {
             }
         }
 
-        if is_wireless {
-            512
-        } else if is_cellular {
-            312
-        } else {
-            1000
-        }
-    }
-
-    /// Populates baseline metrics, adapter ifnames, and gateways from mock fallback adapters.
-    fn populate_mock_baseline(&self, mocks: &[AdapterInfo]) {
-        let mut base = self.baseline_metrics.lock().unwrap();
-        let mut ifnames = self.adapter_ifnames.lock().unwrap();
-        let mut gws = self.adapter_gateways.lock().unwrap();
-        for m in mocks {
-            base.entry(m.name.clone()).or_insert(m.current_metric);
-            base.entry(m.id.clone()).or_insert(m.current_metric);
-            ifnames.entry(m.name.clone()).or_insert(m.id.clone());
-            ifnames.entry(m.id.clone()).or_insert(m.id.clone());
-            if let Some(ref gw) = m.gateway {
-                gws.entry(m.name.clone()).or_insert(gw.clone());
-                gws.entry(m.id.clone()).or_insert(gw.clone());
+        if is_wireless && validate_interface_name(ifname).is_ok() {
+            if let Ok(output) = Command::new("iw").args(["dev", ifname, "link"]).output() {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Some(mbps) = Self::parse_iw_bitrate(&stdout) {
+                        return mbps;
+                    }
+                }
             }
         }
+
+        0
+    }
+
+    /// Parses `rx bitrate:` (or fallback `tx bitrate:`) from `iw dev <iface> link` output.
+    pub fn parse_iw_bitrate(iw_output: &str) -> Option<u64> {
+        for prefix in ["rx bitrate:", "tx bitrate:"] {
+            for line in iw_output.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    if let Some(num_token) = rest.split_whitespace().next() {
+                        if let Ok(val) = num_token.parse::<f64>() {
+                            if val > 0.0 {
+                                return Some(val.round() as u64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -192,20 +416,8 @@ impl LinuxNetworkManager {
 impl NetworkManager for LinuxNetworkManager {
     async fn enumerate_adapters(&self) -> Result<Vec<AdapterInfo>, String> {
         let sys_net = Path::new("/sys/class/net");
-        if !sys_net.exists() {
-            let mocks = AdapterInfo::mock_adapters();
-            self.populate_mock_baseline(&mocks);
-            return Ok(mocks);
-        }
-
-        let entries = match fs::read_dir(sys_net) {
-            Ok(e) => e,
-            Err(_) => {
-                let mocks = AdapterInfo::mock_adapters();
-                self.populate_mock_baseline(&mocks);
-                return Ok(mocks);
-            }
-        };
+        let entries =
+            fs::read_dir(sys_net).map_err(|e| format!("Failed to read /sys/class/net: {}", e))?;
 
         let default_routes = Self::parse_default_routes();
         let ip_map = Self::parse_interface_ip_addresses();
@@ -295,7 +507,7 @@ impl NetworkManager for LinuxNetworkManager {
                 (n, "Ethernet".to_string(), d)
             };
 
-            // 6. Speed
+            // 6. Real Speed
             let link_speed_mbps = Self::resolve_link_speed(&ifname, is_wireless, is_cellular);
 
             // 7. Route and Gateway
@@ -346,13 +558,6 @@ impl NetworkManager for LinuxNetworkManager {
             });
         }
 
-        // If no physical adapters were discovered (e.g. running inside container), fall back to mock adapters
-        if discovered.is_empty() {
-            let mocks = AdapterInfo::mock_adapters();
-            self.populate_mock_baseline(&mocks);
-            return Ok(mocks);
-        }
-
         // Sort so that Ethernet comes first, followed by Wi-Fi, then Cellular
         discovered.sort_by_key(|a| match a.name.as_str() {
             "Ethernet" => 0,
@@ -364,64 +569,90 @@ impl NetworkManager for LinuxNetworkManager {
     }
 
     async fn set_interface_metric(&self, adapter_name: &str, metric: u32) -> Result<(), String> {
-        {
-            let mut map = self.metric_assignments.lock().unwrap();
-            map.insert(adapter_name.to_string(), metric);
+        if !Self::has_net_admin_capability() {
+            return Err(format!(
+                "Insufficient privileges: CAP_NET_ADMIN or root is required to set metric for '{}'.",
+                adapter_name
+            ));
+        }
+
+        let needs_enum = { self.adapter_ifnames.lock().unwrap().is_empty() };
+        if needs_enum {
+            let _ = self.enumerate_adapters().await?;
         }
 
         let (ifname, gateway) = {
             let ifnames = self.adapter_ifnames.lock().unwrap();
             let gws = self.adapter_gateways.lock().unwrap();
-            let ifn = ifnames
+            let Some(ifn) = ifnames.get(adapter_name).cloned() else {
+                return Err(format!("Unknown network adapter '{}'.", adapter_name));
+            };
+            let gw = gws
                 .get(adapter_name)
                 .cloned()
-                .unwrap_or_else(|| adapter_name.to_string());
-            let gw = gws.get(adapter_name).cloned();
+                .or_else(|| gws.get(&ifn).cloned());
             (ifn, gw)
         };
 
-        if Self::has_net_admin_capability() {
-            if let Some(ref gw_ip) = gateway {
-                let ifindex = unsafe {
-                    let c_name = std::ffi::CString::new(ifname.clone()).unwrap_or_default();
-                    libc::if_nametoindex(c_name.as_ptr())
-                };
+        let gw_ip = gateway.ok_or_else(|| {
+            format!(
+                "Adapter '{}' ({}) has no active IPv4 default gateway.",
+                adapter_name, ifname
+            )
+        })?;
 
-                if ifindex > 0 {
-                    if let Err(e) = Self::apply_netlink_metric(ifindex, gw_ip, metric).await {
-                        log::warn!(
-                            "Netlink metric modification returned error ({}): falling back to simulated state",
-                            e
-                        );
-                    } else {
-                        log::info!(
-                            "Netlink route priority updated: interface {} assigned metric {}",
-                            ifname,
-                            metric
-                        );
-                    }
-                }
-            }
-        } else {
-            log::info!(
-                "LinuxNetworkManager: Unprivileged mode (CAP_NET_ADMIN absent); recorded metric {} for '{}' in simulation mode.",
-                metric,
-                adapter_name
-            );
+        let c_name = std::ffi::CString::new(ifname.clone())
+            .map_err(|_| format!("Invalid interface name '{}'", ifname))?;
+        let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if ifindex == 0 {
+            return Err(format!(
+                "Failed to resolve kernel ifindex for '{}' ({}).",
+                adapter_name, ifname
+            ));
         }
 
+        Self::apply_netlink_metric(ifindex, &gw_ip, metric).await?;
+
+        {
+            let mut map = self.metric_assignments.lock().unwrap();
+            map.insert(adapter_name.to_string(), metric);
+            map.insert(ifname.clone(), metric);
+        }
+
+        log::info!(
+            "Netlink route priority updated: interface {} assigned metric {}",
+            ifname,
+            metric
+        );
         Ok(())
     }
 
     async fn restore_default_metrics(&self) -> Result<(), String> {
         let is_empty = { self.baseline_metrics.lock().unwrap().is_empty() };
         if is_empty {
-            let _ = self.enumerate_adapters().await;
+            self.enumerate_adapters().await?;
         }
-        let baseline = self.baseline_metrics.lock().unwrap().clone();
-        for (name, metric) in &baseline {
-            let _ = self.set_interface_metric(name, *metric).await;
+
+        let targets: Vec<(String, u32)> = {
+            let baseline = self.baseline_metrics.lock().unwrap();
+            let ifnames = self.adapter_ifnames.lock().unwrap();
+            let gws = self.adapter_gateways.lock().unwrap();
+
+            let mut seen_ifaces = BTreeSet::new();
+            let mut list = Vec::new();
+            for (key, metric) in baseline.iter() {
+                let ifn = ifnames.get(key).cloned().unwrap_or_else(|| key.clone());
+                if gws.contains_key(&ifn) && seen_ifaces.insert(ifn.clone()) {
+                    list.push((ifn, *metric));
+                }
+            }
+            list
+        };
+
+        for (ifn, metric) in targets {
+            self.set_interface_metric(&ifn, metric).await?;
         }
+
         log::info!("LinuxNetworkManager: Host baseline default metrics restored.");
         Ok(())
     }
@@ -433,6 +664,7 @@ pub struct LinuxFirewallManager {
     pub preferred_adapter: Mutex<Option<String>>,
     pub allowed_executables: Mutex<Vec<String>>,
     pub blocked_interfaces: Mutex<Vec<String>>,
+    pub allowed_uids_count: Mutex<u32>,
     pub active_rules_count: Mutex<u32>,
     pub should_fail: AtomicBool,
     pub enable_calls: AtomicU32,
@@ -454,6 +686,7 @@ impl LinuxFirewallManager {
             preferred_adapter: Mutex::new(None),
             allowed_executables: Mutex::new(Vec::new()),
             blocked_interfaces: Mutex::new(Vec::new()),
+            allowed_uids_count: Mutex::new(0),
             active_rules_count: Mutex::new(0),
             should_fail: AtomicBool::new(false),
             enable_calls: AtomicU32::new(0),
@@ -462,11 +695,29 @@ impl LinuxFirewallManager {
         }
     }
 
-    /// Construct the atomic nftables transaction script
+    /// Construct the atomic nftables transaction script (with sanitized interface and app tokens).
     pub fn build_nftables_script(
         preferred_adapter: Option<&str>,
         allowed_executables: &[String],
     ) -> String {
+        let uids = resolve_allowed_uids(allowed_executables);
+        Self::build_nftables_script_with_uids(preferred_adapter, allowed_executables, &uids)
+            .unwrap_or_else(|e| panic!("Invalid nftables script input: {}", e))
+    }
+
+    /// Checked nftables script builder rejecting unsafe interface names or executable tokens.
+    pub fn build_nftables_script_with_uids(
+        preferred_adapter: Option<&str>,
+        allowed_executables: &[String],
+        allowed_uids: &[u32],
+    ) -> Result<String, String> {
+        if let Some(pref) = preferred_adapter {
+            validate_interface_name(pref)?;
+        }
+        for app in allowed_executables {
+            validate_executable_token(app)?;
+        }
+
         let mut script = String::new();
         script.push_str("table inet nexus_lockdown\n");
         script.push_str("delete table inet nexus_lockdown\n");
@@ -484,29 +735,34 @@ impl LinuxFirewallManager {
             script.push_str(&format!("        oifname \"{}\" accept\n", pref));
         }
 
-        // Tracked application handles (enforced via preferred interface gating and process monitoring)
+        for uid in allowed_uids {
+            script.push_str(&format!("        meta skuid {} accept\n", uid));
+        }
+
+        // Tracked application handles
         for (i, app) in allowed_executables.iter().enumerate() {
             let handle = 10 + i;
             script.push_str(&format!(
                 "        # application handle {}: {}\n",
-                handle, app
+                handle,
+                app.trim()
             ));
         }
 
         script.push_str("    }\n");
         script.push_str("}\n");
-        script
+        Ok(script)
     }
 
-    /// Reconciles and deletes any stale nexus_lockdown table from previous crash/reboot
+    /// Reconciles and deletes any stale `nexus_lockdown` table from previous crash/reboot.
     pub fn reconcile_startup() {
         if LinuxNetworkManager::has_net_admin_capability() {
             let script = "table inet nexus_lockdown\ndelete table inet nexus_lockdown\n";
-            let child = std::process::Command::new("nft")
+            let child = Command::new("nft")
                 .args(["-f", "-"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn();
             if let Ok(mut c) = child {
                 if let Some(mut stdin) = c.stdin.take() {
@@ -518,10 +774,12 @@ impl LinuxFirewallManager {
         }
     }
 
-    /// Returns the count of active Netfilter kernel packet rules installed (6 base + 1 preferred if set).
+    /// Returns the count of active Netfilter kernel packet rules installed
+    /// (6 base + 1 preferred if set + allowed UID `meta skuid` rules).
     pub fn active_kernel_rules_count(&self) -> u32 {
         let has_pref = self.preferred_adapter.lock().unwrap().is_some();
-        6 + if has_pref { 1 } else { 0 }
+        let uid_rules = *self.allowed_uids_count.lock().unwrap();
+        6 + (if has_pref { 1 } else { 0 }) + uid_rules
     }
 
     /// Returns the count of actively tracked application isolation handles.
@@ -547,15 +805,105 @@ impl FirewallManager for LinuxFirewallManager {
         }
         self.enable_calls.fetch_add(1, Ordering::SeqCst);
 
-        // 1. Deduplicate allowed executables
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            return Err(
+                "Insufficient privileges: CAP_NET_ADMIN or root is required to apply nftables lockdown."
+                    .to_string(),
+            );
+        }
+
+        // 1. Validate & deduplicate allowed executables
         let mut deduped: Vec<String> = Vec::new();
         for app in allowed_executables {
-            if !deduped.contains(app) {
-                deduped.push(app.clone());
+            validate_executable_token(app)?;
+            let trimmed = app.trim().to_string();
+            if !deduped.contains(&trimmed) {
+                deduped.push(trimmed);
             }
         }
 
-        // 2. Assign handle IDs starting at 10
+        // 2. Resolve & strictly validate preferred adapter device ID
+        let mut blocked_ifaces = Vec::new();
+        let mut resolved_dev_name: Option<String> = None;
+
+        if let Some(pref) = preferred_adapter {
+            let pref_trimmed = pref.trim();
+            if pref_trimmed.is_empty() {
+                return Err("Preferred adapter name must not be empty".to_string());
+            }
+
+            let net_mgr = get_network_manager();
+            let adapters = net_mgr.enumerate_adapters().await?;
+            if let Some(matched) = adapters
+                .iter()
+                .find(|ad| ad.name == pref_trimmed || ad.id == pref_trimmed)
+            {
+                let matched_id = matched.id.clone();
+                validate_interface_name(&matched_id)?;
+                for ad in &adapters {
+                    if ad.id != matched_id {
+                        blocked_ifaces.push(ad.name.clone());
+                    }
+                }
+                resolved_dev_name = Some(matched_id);
+            } else if validate_interface_name(pref_trimmed).is_ok()
+                && Path::new(&format!("/sys/class/net/{}", pref_trimmed)).exists()
+            {
+                resolved_dev_name = Some(pref_trimmed.to_string());
+                for ad in adapters {
+                    if ad.id != pref_trimmed && ad.name != pref_trimmed {
+                        blocked_ifaces.push(ad.name);
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "Unknown or invalid preferred adapter '{}'",
+                    pref_trimmed
+                ));
+            }
+        }
+
+        // 3. Build and validate nftables script with running allowed UIDs
+        let allowed_uids = resolve_allowed_uids(&deduped);
+        let script = Self::build_nftables_script_with_uids(
+            resolved_dev_name.as_deref(),
+            &deduped,
+            &allowed_uids,
+        )?;
+
+        // 4. Execute nft -f - atomically
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn nft command: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|e| format!("Failed to write nftables script to stdin: {}", e))?;
+        }
+
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting on nft process: {}", e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "nftables failed with status {}: {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+
+        let kernel_rules =
+            6 + (if resolved_dev_name.is_some() { 1 } else { 0 }) + (allowed_uids.len() as u32);
+        let app_handles = deduped.len() as u32;
+        let total_rules = kernel_rules + app_handles;
+
         {
             let mut handles = self.rule_handles.lock().unwrap();
             handles.clear();
@@ -563,95 +911,19 @@ impl FirewallManager for LinuxFirewallManager {
                 handles.insert(app.clone(), 10 + i as u32);
             }
         }
-
-        // 3. Resolve preferred adapter device ID and determine blocked interfaces
-        let mut blocked_ifaces = Vec::new();
-        let mut resolved_dev_name: Option<String> = None;
-
-        if let Some(pref) = preferred_adapter {
-            let net_mgr = super::get_network_manager();
-            if let Ok(adapters) = net_mgr.enumerate_adapters().await {
-                // Resolve user-facing name (e.g. "Ethernet") to kernel device name (e.g. "eth0")
-                if let Some(matched) = adapters.iter().find(|ad| ad.name == pref || ad.id == pref) {
-                    resolved_dev_name = Some(matched.id.clone());
-                }
-
-                for ad in adapters {
-                    if ad.name != pref && ad.id != pref {
-                        blocked_ifaces.push(ad.name);
-                    }
-                }
-            }
-
-            // Fallback: if not found in enumerated adapters or pref is already a physical device id
-            if resolved_dev_name.is_none() {
-                resolved_dev_name = Some(pref.to_string());
-            }
-        }
-
-        // 4. Calculate rule counts: active Netfilter kernel rules + tracked application handles
-        let kernel_rules = 6 + (if preferred_adapter.is_some() { 1 } else { 0 });
-        let app_handles = deduped.len() as u32;
-        let total_rules = kernel_rules + app_handles;
-
-        // 5. Apply via nftables if privileged
-        if LinuxNetworkManager::has_net_admin_capability() {
-            let script = Self::build_nftables_script(resolved_dev_name.as_deref(), &deduped);
-            let child = std::process::Command::new("nft")
-                .args(["-f", "-"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn();
-
-            match child {
-                Ok(mut c) => {
-                    if let Some(mut stdin) = c.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(script.as_bytes());
-                    }
-                    match c.wait_with_output() {
-                        Ok(out) if out.status.success() => {
-                            log::info!(
-                                "LinuxFirewallManager: nftables lockdown successfully applied ({} directives: {} kernel rules, {} app handles).",
-                                total_rules,
-                                kernel_rules,
-                                app_handles
-                            );
-                        }
-                        Ok(out) => {
-                            log::warn!(
-                                "LinuxFirewallManager: nft exited with code {}: {:?}. Falling back to simulation mode.",
-                                out.status,
-                                String::from_utf8_lossy(&out.stderr)
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "LinuxFirewallManager: nft command execution failed: {}. Falling back to simulation mode.",
-                                e
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "LinuxFirewallManager: nft not available ({}). Operating in simulation mode.",
-                        e
-                    );
-                }
-            }
-        } else {
-            log::info!(
-                "LinuxFirewallManager: Unprivileged mode (CAP_NET_ADMIN absent); recorded lockdown in simulation mode."
-            );
-        }
-
+        *self.allowed_uids_count.lock().unwrap() = allowed_uids.len() as u32;
         *self.active_rules_count.lock().unwrap() = total_rules;
         *self.preferred_adapter.lock().unwrap() = preferred_adapter.map(|s| s.to_string());
         *self.allowed_executables.lock().unwrap() = deduped;
         *self.blocked_interfaces.lock().unwrap() = blocked_ifaces;
         self.is_active.store(true, Ordering::SeqCst);
+
+        log::info!(
+            "LinuxFirewallManager: nftables lockdown applied ({} directives: {} kernel rules, {} app handles).",
+            total_rules,
+            kernel_rules,
+            app_handles
+        );
 
         Ok(total_rules)
     }
@@ -662,27 +934,44 @@ impl FirewallManager for LinuxFirewallManager {
         }
         self.disable_calls.fetch_add(1, Ordering::SeqCst);
 
-        let count = *self.active_rules_count.lock().unwrap();
-        let flushed = if count > 0 { count } else { 4 };
-
-        if LinuxNetworkManager::has_net_admin_capability() {
-            let script = "table inet nexus_lockdown\ndelete table inet nexus_lockdown\n";
-            let child = std::process::Command::new("nft")
-                .args(["-f", "-"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-
-            if let Ok(mut c) = child {
-                if let Some(mut stdin) = c.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(script.as_bytes());
-                }
-                let _ = c.wait();
-            }
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            return Err(
+                "Insufficient privileges: CAP_NET_ADMIN or root is required to flush nftables lockdown."
+                    .to_string(),
+            );
         }
 
+        let flushed = *self.active_rules_count.lock().unwrap();
+
+        let script = "table inet nexus_lockdown\ndelete table inet nexus_lockdown\n";
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn nft flush command: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|e| format!("Failed to write nft flush script: {}", e))?;
+        }
+
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting on nft flush process: {}", e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "nftables flush failed with status {}: {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+
+        *self.allowed_uids_count.lock().unwrap() = 0;
         *self.active_rules_count.lock().unwrap() = 0;
         *self.preferred_adapter.lock().unwrap() = None;
         self.allowed_executables.lock().unwrap().clear();
@@ -704,5 +993,375 @@ impl FirewallManager for LinuxFirewallManager {
     async fn emergency_flush(&self) -> Result<u32, String> {
         self.emergency_flush_calls.fetch_add(1, Ordering::SeqCst);
         self.flush_lockdown().await
+    }
+}
+
+pub struct LinuxProcessWatcher;
+
+impl Default for LinuxProcessWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxProcessWatcher {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl ProcessWatcher for LinuxProcessWatcher {
+    async fn list_running_processes(&self) -> Result<Vec<RunningProcess>, String> {
+        let entries = fs::read_dir("/proc").map_err(|e| format!("Failed to read /proc: {}", e))?;
+        let mut processes = Vec::new();
+
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Ok(pid) = fname.parse::<u32>() else {
+                continue;
+            };
+            let proc_dir = entry.path();
+            let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
+                continue;
+            };
+            let name = comm.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            let cmdline = fs::read(proc_dir.join("cmdline"))
+                .map(|bytes| {
+                    bytes
+                        .split(|b| *b == 0)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| String::from_utf8_lossy(part).to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+
+            processes.push(RunningProcess {
+                pid,
+                name,
+                cmdline,
+                matched_game: None,
+            });
+        }
+
+        processes.sort_by_key(|p| p.pid);
+        Ok(processes)
+    }
+
+    async fn scan_running_games(
+        &self,
+        known_executables: &[String],
+    ) -> Result<Vec<RunningProcess>, String> {
+        let all = self.list_running_processes().await?;
+        let matched = all
+            .into_iter()
+            .filter_map(|mut proc| {
+                let exe_path = fs::read_link(format!("/proc/{}/exe", proc.pid))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let hit = known_executables.iter().find(|target| {
+                    process_matches_executable(&proc.name, &proc.cmdline, &exe_path, target)
+                });
+                if let Some(matched_target) = hit {
+                    proc.matched_game = Some(matched_target.clone());
+                    Some(proc)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(matched)
+    }
+}
+
+pub struct LinuxAdapterTuner;
+
+impl Default for LinuxAdapterTuner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxAdapterTuner {
+    pub fn new() -> Self {
+        Self
+    }
+
+    async fn resolve_ifname(adapter_id: &str) -> Result<(String, bool), String> {
+        let trimmed = adapter_id.trim();
+        if trimmed.is_empty() {
+            return Err("Adapter identifier must not be empty".to_string());
+        }
+        let net_mgr = get_network_manager();
+        let adapters = net_mgr.enumerate_adapters().await?;
+        if let Some(ad) = adapters
+            .iter()
+            .find(|a| a.id == trimmed || a.name == trimmed)
+        {
+            validate_interface_name(&ad.id)?;
+            if !Path::new(&format!("/sys/class/net/{}/ifindex", ad.id)).exists() {
+                return Err(format!(
+                    "Network interface '{}' has no sysfs ifindex",
+                    ad.id
+                ));
+            }
+            return Ok((ad.id.clone(), ad.is_wireless));
+        }
+
+        if validate_interface_name(trimmed).is_ok()
+            && Path::new(&format!("/sys/class/net/{}/ifindex", trimmed)).exists()
+        {
+            let is_wireless = Path::new(&format!("/sys/class/net/{}/phy80211", trimmed)).exists()
+                || Path::new(&format!("/sys/class/net/{}/wireless", trimmed)).exists();
+            return Ok((trimmed.to_string(), is_wireless));
+        }
+
+        Err(format!("Unknown network adapter '{}'", adapter_id))
+    }
+}
+
+#[async_trait]
+impl AdapterTuner for LinuxAdapterTuner {
+    async fn get_advanced_properties(
+        &self,
+        adapter_id: &str,
+    ) -> Result<Vec<AdapterProperty>, String> {
+        let (ifname, is_wireless) = Self::resolve_ifname(adapter_id).await?;
+        let mut props = Vec::new();
+
+        let mtu = fs::read_to_string(format!("/sys/class/net/{}/mtu", ifname))
+            .unwrap_or_else(|_| "1500".to_string())
+            .trim()
+            .to_string();
+        props.push(AdapterProperty {
+            key: "mtu".to_string(),
+            label: "MTU Size".to_string(),
+            description: "Maximum transmission unit in bytes (requires CAP_NET_ADMIN to modify)."
+                .to_string(),
+            category: "Packet Sizing".to_string(),
+            value: mtu,
+            options: vec![
+                "1500".to_string(),
+                "1492".to_string(),
+                "1480".to_string(),
+                "1400".to_string(),
+                "9000".to_string(),
+            ],
+            writable: true,
+        });
+
+        let txq = fs::read_to_string(format!("/sys/class/net/{}/tx_queue_len", ifname))
+            .unwrap_or_else(|_| "1000".to_string())
+            .trim()
+            .to_string();
+        props.push(AdapterProperty {
+            key: "txqueuelen".to_string(),
+            label: "TX Queue Length".to_string(),
+            description: "Kernel transmit ring queue depth in packets.".to_string(),
+            category: "Buffer & Queuing".to_string(),
+            value: txq,
+            options: vec![
+                "500".to_string(),
+                "1000".to_string(),
+                "2000".to_string(),
+                "4096".to_string(),
+            ],
+            writable: true,
+        });
+
+        let operstate = fs::read_to_string(format!("/sys/class/net/{}/operstate", ifname))
+            .unwrap_or_else(|_| "unknown".to_string())
+            .trim()
+            .to_string();
+        props.push(AdapterProperty {
+            key: "operstate".to_string(),
+            label: "Operational State".to_string(),
+            description: "Current Linux kernel interface operational state.".to_string(),
+            category: "Hardware Status".to_string(),
+            value: operstate,
+            options: Vec::new(),
+            writable: false,
+        });
+
+        if is_wireless {
+            let ps_val = Command::new("iw")
+                .args(["dev", &ifname, "get", "power_save"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                    if s.contains("off") {
+                        Some("off".to_string())
+                    } else if s.contains("on") {
+                        Some("on".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+
+            props.push(AdapterProperty {
+                key: "power_save".to_string(),
+                label: "Wi-Fi Power Save".to_string(),
+                description: "Disabling 802.11 power save reduces wireless wake-up latency spikes."
+                    .to_string(),
+                category: "Wireless Radio".to_string(),
+                value: ps_val,
+                options: vec!["off".to_string(), "on".to_string()],
+                writable: true,
+            });
+        }
+
+        Ok(props)
+    }
+
+    async fn set_property(&self, adapter_id: &str, key: &str, value: &str) -> Result<(), String> {
+        let (ifname, is_wireless) = Self::resolve_ifname(adapter_id).await?;
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            return Err(format!(
+                "Insufficient privileges: CAP_NET_ADMIN or root is required to set '{}' on '{}'.",
+                key, ifname
+            ));
+        }
+
+        let val_trimmed = value.trim();
+        let output = match key {
+            "mtu" => {
+                let mtu: u32 = val_trimmed
+                    .parse()
+                    .map_err(|_| format!("Invalid MTU '{}': expected integer", value))?;
+                if !(576..=9000).contains(&mtu) {
+                    return Err(format!("MTU {} out of valid range (576..=9000)", mtu));
+                }
+                Command::new("ip")
+                    .args(["link", "set", "dev", &ifname, "mtu", &mtu.to_string()])
+                    .output()
+                    .map_err(|e| format!("Failed to execute 'ip link': {}", e))?
+            }
+            "txqueuelen" => {
+                let qlen: u32 = val_trimmed
+                    .parse()
+                    .map_err(|_| format!("Invalid txqueuelen '{}': expected integer", value))?;
+                if !(1..=65536).contains(&qlen) {
+                    return Err(format!(
+                        "txqueuelen {} out of valid range (1..=65536)",
+                        qlen
+                    ));
+                }
+                Command::new("ip")
+                    .args([
+                        "link",
+                        "set",
+                        "dev",
+                        &ifname,
+                        "txqueuelen",
+                        &qlen.to_string(),
+                    ])
+                    .output()
+                    .map_err(|e| format!("Failed to execute 'ip link': {}", e))?
+            }
+            "power_save" => {
+                if !is_wireless {
+                    return Err(format!("Adapter '{}' is not a wireless interface", ifname));
+                }
+                let mode = match val_trimmed.to_lowercase().as_str() {
+                    "off" => "off",
+                    "on" => "on",
+                    _ => {
+                        return Err(format!(
+                            "Invalid power_save value '{}': expected 'on' or 'off'",
+                            value
+                        ))
+                    }
+                };
+                Command::new("iw")
+                    .args(["dev", &ifname, "set", "power_save", mode])
+                    .output()
+                    .map_err(|e| format!("Failed to execute 'iw': {}", e))?
+            }
+            _ => return Err(format!("Unsupported or read-only property '{}'", key)),
+        };
+
+        if !output.status.success() {
+            return Err(format!(
+                "Failed to update '{}' on '{}': {}",
+                key,
+                ifname,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn reset_properties(&self, adapter_id: &str) -> Result<(), String> {
+        let (_ifname, is_wireless) = Self::resolve_ifname(adapter_id).await?;
+        self.set_property(adapter_id, "mtu", "1500").await?;
+        self.set_property(adapter_id, "txqueuelen", "1000").await?;
+        if is_wireless {
+            self.set_property(adapter_id, "power_save", "on").await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_interface_name_rejects_traversal() {
+        assert!(validate_interface_name(".").is_err());
+        assert!(validate_interface_name("..").is_err());
+        assert!(validate_interface_name(".hidden").is_err());
+        assert!(validate_interface_name("eth0..1").is_err());
+        assert!(validate_interface_name("eth0.10").is_ok());
+        assert!(validate_interface_name("wlan0").is_ok());
+        assert!(validate_interface_name("enp3s0-1_a").is_ok());
+    }
+
+    #[test]
+    fn test_parse_default_routes_retains_lowest_metric() {
+        let sample = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t5\t00000000\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t20\t00000000\t0\t0\t0
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t35\t00000000\t0\t0\t0
+";
+        let routes = LinuxNetworkManager::parse_default_routes_from_str(sample);
+        assert_eq!(routes.get("eth0"), Some(&("192.168.1.1".to_string(), 5)));
+        assert_eq!(routes.get("wlan0"), Some(&("192.168.2.1".to_string(), 20)));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_ifname_rejects_dot_and_non_interface_entries() {
+        assert!(LinuxAdapterTuner::resolve_ifname(".").await.is_err());
+        assert!(LinuxAdapterTuner::resolve_ifname("..").await.is_err());
+        assert!(LinuxAdapterTuner::resolve_ifname("bonding_masters")
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_linux_firewall_active_kernel_rules_includes_uid_count() {
+        let fw = LinuxFirewallManager::new();
+        assert_eq!(fw.active_kernel_rules_count(), 6);
+        *fw.preferred_adapter.lock().unwrap() = Some("eth0".to_string());
+        *fw.allowed_uids_count.lock().unwrap() = 3;
+        fw.rule_handles
+            .lock()
+            .unwrap()
+            .insert("game".to_string(), 10);
+        assert_eq!(fw.active_kernel_rules_count(), 10);
+        assert_eq!(fw.tracked_app_handles_count(), 1);
+        assert_eq!(fw.total_rules_count(), 11);
     }
 }

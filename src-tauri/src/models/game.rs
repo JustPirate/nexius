@@ -23,3 +23,13 @@ impl GameDetectedEvent {
         }
     }
 }
+
+/// Snapshot of a running OS process observed by `ProcessWatcher`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningProcess {
+    pub pid: u32,
+    pub name: String,
+    pub cmdline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_game: Option<String>,
+}

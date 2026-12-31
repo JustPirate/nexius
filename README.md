@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 [![Tauri](https://img.shields.io/badge/GUI-Tauri%20v2-24C8D8.svg)](https://v2.tauri.app)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Linux%20%26%20SteamOS-informational.svg)]()
-[![Tests: 714 Passing](https://img.shields.io/badge/Tests-714%2F714%20Passing%20(100%25)-brightgreen.svg)]()
+[![Tests: 731 Passing](https://img.shields.io/badge/Tests-731%2F731%20Passing%20(100%25)-brightgreen.svg)]()
 [![Anti-Cheat](https://img.shields.io/badge/Anti--Cheat-100%25%20Compliant%20(Vanguard%20%7C%20EAC%20Safe)-success.svg)](SECURITY.md)
 
 ---
@@ -65,7 +65,7 @@ Unlike cloud-routed commercial tunneling VPNs that introduce latency overhead, a
 * **Rolling Statistical Buffer:** $N=30$ circular buffer calculating rolling mean RTT, population standard deviation for jitter (Welford's algorithm), and packet loss percentage.
 * **Multi-Objective Route Scoring (0–100 Scale):**
   * `Lowest Latency`: Exponential penalty on RTT (optimal for twitch FPS).
-  * `Balanced Gaming`: Balanced weighting (40% latency, 35% stability, 25% throughput).
+  * `Balanced Gaming`: Balanced weighting (55% latency, 30% stability, 15% throughput).
   * `Maximum Throughput`: Bandwidth capacity optimization.
   * `Most Stable`: Strict penalty on jitter and packet drop (favors stable wired Ethernet).
 * **Zero-Disruption Priority Steering:** Dynamically updates default route metrics (`5` for preferred, `25` for standby) so new sockets use the fastest path without breaking established streams.
@@ -147,14 +147,6 @@ cargo build --manifest-path src-tauri/Cargo.toml --release
 ./src-tauri/target/debug/nexus-net
 ```
 
-#### Option D: Standalone Browser Mock Preview
-To inspect or test the UI in any browser without compiling Rust:
-```bash
-# Open modular UI in your default browser (includes built-in telemetry simulation)
-xdg-open src-ui/index.html   # On Linux
-start src-ui/index.html      # On Windows
-```
-
 ---
 
 ## 🧪 Testing & Verification
@@ -163,11 +155,8 @@ start src-ui/index.html      # On Windows
 
 #### On Linux:
 ```bash
-# Run complete verification (Adapter discovery, UDP math, Route metrics, Namespace firewall, Watchdog)
+# Run complete verification (Adapter discovery, UDP math, Route metrics, Namespace firewall, Watchdog, Cargo tests)
 ./scripts/verify_subsystems.sh
-
-# Run simulation mode without modifying system network state
-./scripts/verify_subsystems.sh --dry-run
 ```
 
 #### On Windows:
@@ -175,7 +164,7 @@ start src-ui/index.html      # On Windows
 powershell -ExecutionPolicy Bypass -File .\scripts\verify_subsystems.ps1
 ```
 
-### Run Full Automated Test Suite (714 Tests)
+### Run Full Automated Test Suite (731 Tests)
 
 ```bash
 # Run all workspace unit and integration tests
@@ -215,7 +204,7 @@ nexius/
 │   ├── css/style.css                  # Cyber-mesh dark theme and tokens
 │   └── js/
 │       ├── main.js                    # UI router and navigation controller
-│       ├── ipc.js                     # Dual-mode Tauri IPC bridge with browser mock fallback
+│       ├── ipc.js                     # Tauri v2 IPC command and event bridge
 │       ├── state.js                   # Reactive UI state store
 │       ├── chart.js                   # High-performance SVG real-time telemetry chart
 │       └── screens/                   # 11 Modular screen views (Dashboard, Route Optimizer, etc.)
@@ -226,19 +215,19 @@ nexius/
 │   ├── src/
 │   │   ├── main.rs                    # Desktop application entrypoint
 │   │   ├── lib.rs                     # Tauri builder and IPC command registration
-│   │   ├── commands/                  # Strongly-typed IPC command handlers
+│   │   ├── commands/                  # Strongly-typed IPC command handlers (20 commands)
 │   │   ├── engine/                    # Core async services
 │   │   │   ├── telemetry.rs           # Multi-interface telemetry coordinator
 │   │   │   ├── prober.rs              # Socket-pinned unprivileged UDP prober
-│   │   │   ├── stats.rs               # Sliding window ($N=30$) and jitter standard deviation
+│   │   │   ├── stats.rs               # Sliding window (N=30) and jitter standard deviation
 │   │   │   ├── route_optimizer.rs     # 4 scoring formulas and auto-routing daemon
-│   │   │   ├── firewall.rs            # Lockdown firewall controller
+│   │   │   ├── diagnostics.rs         # 4-stage network diagnostics pipeline
+│   │   │   ├── process_watcher.rs     # Live OS game process detection & allowlist mapping
 │   │   │   └── watchdog.rs            # Dedicated fail-safe heartbeat thread
 │   │   ├── hal/                       # Hardware Abstraction Layer
-│   │   │   ├── linux.rs               # Linux Netlink & nftables implementations
-│   │   │   ├── windows.rs             # Windows IP Helper & WFP implementations
-│   │   │   └── mock.rs                # Mock HAL for unit & CI test execution
-│   │   └── models/                    # Data transfer objects and event contracts
+│   │   │   ├── linux.rs               # Linux Netlink, nftables, /proc & iw/sysfs implementations
+│   │   │   └── windows.rs             # Windows IP Helper, WFP, Toolhelp32 & NetAdapter implementations
+│   │   └── models/                    # Data transfer objects, AppConfig, and event contracts
 │   └── tests/                         # Subsystem and integration test suites
 └── tests/                             # Root workspace multi-tier regression tests
 ```

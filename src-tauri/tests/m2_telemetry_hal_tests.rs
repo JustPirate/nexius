@@ -6,10 +6,9 @@ use nexus_net_lib::engine::{
     calculate_bandwidth_rates, synthesize_dns_query_48_bytes, BandwidthSample, RollingBuffer,
     TelemetryEngine, UdpProber,
 };
-use nexus_net_lib::hal::{
-    create_network_manager, is_physical_interface_name, MockNetworkManager, NetworkManager,
-};
-use std::sync::atomic::Ordering;
+#[cfg(target_os = "linux")]
+use nexus_net_lib::hal::LinuxNetworkManager;
+use nexus_net_lib::hal::{create_network_manager, is_physical_interface_name};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -56,46 +55,32 @@ fn test_hal_virtual_interface_filtering_matrix() {
 }
 
 #[tokio::test]
-async fn test_hal_mock_network_manager_lifecycle() {
-    let mgr = MockNetworkManager::new();
-    let adapters = mgr.enumerate_adapters().await.unwrap();
-    assert_eq!(adapters.len(), 3);
-    assert_eq!(adapters[0].name, "Ethernet");
-    assert_eq!(adapters[0].current_metric, 25);
-    assert_eq!(adapters[1].name, "Wi-Fi");
-    assert_eq!(adapters[1].current_metric, 10);
+async fn test_hal_real_network_manager_error_handling() {
+    let mgr = create_network_manager();
+    let err_metric = mgr
+        .set_interface_metric("nonexistent_iface_999", 5)
+        .await
+        .unwrap_err();
+    assert!(!err_metric.is_empty());
 
-    // Update metric
-    mgr.set_interface_metric("Ethernet", 5).await.unwrap();
-    {
-        let assignments = mgr.metric_assignments.lock().unwrap();
-        assert_eq!(*assignments.get("Ethernet").unwrap(), 5);
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        let adapters = mgr.enumerate_adapters().await.unwrap();
+        if let Some(ad) = adapters.first() {
+            let err = mgr.set_interface_metric(&ad.name, 5).await.unwrap_err();
+            assert!(err.contains("CAP_NET_ADMIN") || err.contains("Insufficient"));
+        }
     }
-
-    // Restore baseline
-    mgr.restore_default_metrics().await.unwrap();
-    let assignments_restored = mgr.metric_assignments.lock().unwrap();
-    assert_eq!(*assignments_restored.get("Ethernet").unwrap(), 25);
-}
-
-#[tokio::test]
-async fn test_hal_mock_network_manager_error_handling() {
-    let mgr = MockNetworkManager::new();
-    mgr.should_fail.store(true, Ordering::SeqCst);
-
-    let err = mgr.enumerate_adapters().await.unwrap_err();
-    assert!(err.contains("Netlink enumeration failed"));
-
-    let err_metric = mgr.set_interface_metric("Ethernet", 5).await.unwrap_err();
-    assert!(err_metric.contains("Permission denied"));
 }
 
 #[tokio::test]
 async fn test_hal_create_network_manager_factory() {
     let mgr = create_network_manager();
     let adapters = mgr.enumerate_adapters().await.unwrap();
-    // In any environment, enumerate_adapters must return a valid list (real or mock fallback)
-    assert!(!adapters.is_empty());
+    for ad in &adapters {
+        assert!(is_physical_interface_name(&ad.id));
+        assert!(!ad.name.is_empty());
+    }
 }
 
 // ============================================================================
@@ -143,7 +128,7 @@ fn test_prober_rfc1035_dns_query_synthesis() {
 
 #[tokio::test]
 async fn test_prober_execution_success_and_error_handling() {
-    // 1. Successful probe with mock DNS server
+    // 1. Successful probe with local loopback UDP DNS server
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
 
@@ -297,11 +282,18 @@ async fn test_telemetry_engine_state_and_cadence() {
 
 #[tokio::test]
 async fn test_commands_live_wiring() {
+    let engine = TelemetryEngine::get_or_init();
     let adapters = commands::adapters::get_network_adapters().await.unwrap();
-    assert!(!adapters.is_empty());
-    assert_eq!(adapters[0].name, "Ethernet");
+    for ad in &adapters {
+        assert!(!ad.id.is_empty());
+        assert!(!ad.name.is_empty());
+        engine
+            .record_probe_sample(&ad.name, Some(10.0), 1024, 512, ad.link_speed_mbps)
+            .await;
+    }
 
     let metrics = commands::telemetry::get_live_metrics().await.unwrap();
-    assert!(metrics.contains_key("Wi-Fi"));
-    assert!(metrics.contains_key("Ethernet"));
+    for ad in &adapters {
+        assert!(metrics.contains_key(&ad.name));
+    }
 }

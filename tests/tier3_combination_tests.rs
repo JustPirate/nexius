@@ -1,82 +1,91 @@
 //! Tier 3: Cross-Feature Combination Tests
-//! Verifies 37 pairwise interactions between subsystems and features across the architecture.
+//! Verifies 37 pairwise interactions between real subsystems and features across the architecture.
 
 #![allow(dead_code, unused_imports)]
 
 #[path = "test_helpers.rs"]
 mod test_helpers;
 
-use test_helpers::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use test_helpers::*;
+use tokio::net::UdpSocket;
+
+static SINGLETON_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // 1. F1.1 (Tauri Scaffolding) + F1.4 (IPC Command Handlers)
 #[test]
 fn test_comb_f1_1_and_f1_4_csp_permits_ipc_commands() {
-    let csp = "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost";
+    let conf_raw = std::fs::read_to_string("src-tauri/tauri.conf.json").unwrap();
+    let val: serde_json::Value = serde_json::from_str(&conf_raw).unwrap();
+    let csp = val["app"]["security"]["csp"].as_str().unwrap();
     assert!(csp.contains("ipc:"));
-    let cmd = "get_network_adapters";
-    assert!(!cmd.is_empty());
+    assert_eq!(val["app"]["withGlobalTauri"], true);
 }
 
 // 2. F1.2 (Frontend Modals) + F4.4 (Process Allowlist)
 #[tokio::test]
 async fn test_comb_f1_2_and_f4_4_frontend_allowlist_modal_to_firewall() {
-    let harness = TestHarness::new();
-    let modal_selected_apps = vec!["cs2.exe".to_string(), "discord.exe".to_string()];
-    harness.fw_mgr.enable_lockdown(&modal_selected_apps).await.unwrap();
+    let procs = create_process_watcher()
+        .list_running_processes()
+        .await
+        .unwrap();
+    let resolved = resolve_allowlist_entries(
+        &[
+            "Selected game".to_string(),
+            "Voice chat".to_string(),
+            "cs2.exe".to_string(),
+        ],
+        &procs,
+    );
+    assert!(resolved.contains(&"cs2.exe".to_string()));
 
-    let handles = harness.fw_mgr.rule_handles.lock().unwrap();
-    assert_eq!(handles.len(), 2);
-    assert!(handles.contains_key("cs2.exe"));
-    assert!(handles.contains_key("discord.exe"));
+    #[cfg(target_os = "linux")]
+    {
+        let script = LinuxFirewallManager::build_nftables_script(None, &resolved);
+        assert!(script.contains("# application handle 10:"));
+    }
 }
 
-// 3. F1.3 (Dual Mode IPC) + F2.1 (Physical Interface Enumeration)
+// 3. F1.3 (Tauri IPC Bridge) + F2.1 (Physical Interface Enumeration)
 #[tokio::test]
-async fn test_comb_f1_3_and_f2_1_dual_mode_bridge_formats_adapters() {
-    let harness = TestHarness::new();
-    let raw_adapters = harness.net_mgr.enumerate_adapters().await.unwrap();
-    let json_payload = serde_json::to_string(&raw_adapters).unwrap();
+async fn test_comb_f1_3_and_f2_1_ipc_bridge_formats_real_adapters() {
+    let adapters = commands::adapters::get_network_adapters().await.unwrap();
+    let json_payload = serde_json::to_string(&adapters).unwrap();
     let deserialized: Vec<AdapterInfo> = serde_json::from_str(&json_payload).unwrap();
-    assert_eq!(deserialized.len(), 3);
-    assert_eq!(deserialized[0].name, "Ethernet");
+    assert_eq!(deserialized, adapters);
 }
 
 // 4. F1.4 (IPC Command Handlers) + F3.6 (Dynamic Route Metric Adjustment)
 #[tokio::test]
-async fn test_comb_f1_4_and_f3_6_ipc_apply_route_updates_kernel_metric() {
-    let harness = TestHarness::new();
-    let req = ApplyRouteRequest {
-        adapter_name: "Wi-Fi".to_string(),
-        manual_override: true,
-    };
-    harness.net_mgr.set_interface_metric(&req.adapter_name, 5).await.unwrap();
-    let map = harness.net_mgr.metric_assignments.lock().unwrap();
-    assert_eq!(map.get("Wi-Fi"), Some(&5));
+async fn test_comb_f1_4_and_f3_6_ipc_apply_route_privilege_contract() {
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        let res = commands::routes::apply_preferred_route("Wi-Fi".to_string(), Some(true)).await;
+        assert!(res.is_err(), "Unprivileged apply_preferred_route must fail");
+    }
 }
 
 // 5. F1.4 (IPC Command Handlers) + F4.7 (Emergency Unlock Command)
 #[tokio::test]
-async fn test_comb_f1_4_and_f4_7_ipc_emergency_unlock_flushes_and_restores() {
-    let harness = TestHarness::new();
-    harness.fw_mgr.enable_lockdown(&["game.exe".to_string()]).await.unwrap();
-    harness.net_mgr.set_interface_metric("Ethernet", 5).await.unwrap();
-
-    // Trigger emergency unlock
-    harness.fw_mgr.emergency_flush().await.unwrap();
-    harness.net_mgr.restore_default_metrics().await.unwrap();
-
-    assert!(!harness.fw_mgr.is_lockdown_active().await);
-    let map = harness.net_mgr.metric_assignments.lock().unwrap();
-    assert_eq!(map.get("Ethernet"), Some(&25)); // restored baseline
+async fn test_comb_f1_4_and_f4_7_ipc_emergency_unlock_returns_valid_result() {
+    let res = commands::firewall::emergency_unlock().await.unwrap();
+    assert!(res.cleared);
+    assert!(res.success);
 }
 
 // 6. F2.1 (Physical Enumeration) + F2.2 (Virtual Filtering)
-#[test]
-fn test_comb_f2_1_and_f2_2_enumeration_filters_virtuals_keeps_physical() {
+#[tokio::test]
+async fn test_comb_f2_1_and_f2_2_enumeration_filters_virtuals_keeps_physical() {
+    let adapters = create_network_manager().enumerate_adapters().await.unwrap();
+    for ad in &adapters {
+        assert!(is_physical_interface_name(&ad.id));
+    }
     let interface_candidates = vec!["eth0", "wlan0", "lo", "docker0", "br-lan", "veth123"];
-    let physical: Vec<_> = interface_candidates.into_iter().filter(|i| is_physical_interface_name(i)).collect();
+    let physical: Vec<_> = interface_candidates
+        .into_iter()
+        .filter(|i| is_physical_interface_name(i))
+        .collect();
     assert_eq!(physical, vec!["eth0", "wlan0"]);
 }
 
@@ -84,16 +93,8 @@ fn test_comb_f2_1_and_f2_2_enumeration_filters_virtuals_keeps_physical() {
 #[test]
 fn test_comb_f2_1_and_f2_3_enumeration_classifies_wireless() {
     let adapters = vec![
-        NetworkAdapterInfo {
-            id: "wlan0".to_string(), name: "Wi-Fi".to_string(), display_name: "Wi-Fi 6".to_string(),
-            ip_addresses: vec!["192.168.1.51".to_string()], gateway: Some("192.168.1.1".to_string()),
-            is_up: true, is_wireless: true, link_speed_mbps: 512, current_metric: 35,
-        },
-        NetworkAdapterInfo {
-            id: "eth0".to_string(), name: "Ethernet".to_string(), display_name: "GbE".to_string(),
-            ip_addresses: vec!["192.168.1.50".to_string()], gateway: Some("192.168.1.1".to_string()),
-            is_up: true, is_wireless: false, link_speed_mbps: 1000, current_metric: 25,
-        },
+        make_adapter_fixture("wlan0", "Wi-Fi", true, true, 512, 35),
+        make_adapter_fixture("eth0", "Ethernet", false, true, 1000, 25),
     ];
     let wifi_count = adapters.iter().filter(|a| a.is_wireless).count();
     assert_eq!(wifi_count, 1);
@@ -111,14 +112,30 @@ fn test_comb_f2_4_and_f3_3_link_speed_feeds_throughput_score() {
 }
 
 // 9. F2.5 (Socket Pinned Probes) + F2.6 (Sliding Window Buffer)
-#[test]
-fn test_comb_f2_5_and_f2_6_probes_feed_sliding_buffer() {
+#[tokio::test]
+async fn test_comb_f2_5_and_f2_6_loopback_probes_feed_sliding_buffer() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let mut b = [0u8; 512];
+        for _ in 0..5 {
+            let (n, peer) = server.recv_from(&mut b).await.unwrap();
+            let mut r = b;
+            r[2] |= 0x80;
+            server.send_to(&r[..n], peer).await.unwrap();
+        }
+    });
+
     let mut buf = RollingBuffer::new(30);
-    for _ in 0..15 {
-        buf.push(Some(12.0));
+    for _ in 0..5 {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let prober = UdpProber::new(client, Some(server_addr));
+        let rtt = prober.execute_probe().await.unwrap();
+        buf.push(Some(rtt.as_secs_f64() * 1000.0));
     }
-    assert_eq!(buf.count_total(), 15);
-    assert_eq!(buf.valid_rtts().len(), 15);
+    srv.await.unwrap();
+    assert_eq!(buf.count_total(), 5);
+    assert_eq!(buf.valid_rtts().len(), 5);
 }
 
 // 10. F2.6 (Sliding Window Buffer) + F2.7 (Rolling Statistics)
@@ -144,9 +161,8 @@ fn test_comb_f2_7_and_f2_8_rolling_stats_format_tick_event() {
         latency: buf.mean_latency(),
         jitter: buf.jitter_stddev(),
         loss: buf.packet_loss_pct(),
-        bytes_rx_sec: 10000,
-        bytes_tx_sec: 5000,
-        timestamp: 1000,
+        throughput: Some(512.0),
+        timestamp: Some(1000),
     };
     assert_eq!(tick.latency, 15.0);
     assert_eq!(tick.jitter, 1.0);
@@ -163,7 +179,6 @@ fn test_comb_f2_7_and_f3_1_rolling_stats_drive_latency_score() {
     let jitter = buf.jitter_stddev();
     let loss = buf.packet_loss_pct();
     let s = score_latency(rtt, jitter, loss);
-    // 100 - (2 * 10) = 80
     assert_eq!(s, 80.0);
 }
 
@@ -172,49 +187,45 @@ fn test_comb_f2_7_and_f3_1_rolling_stats_drive_latency_score() {
 fn test_comb_f2_7_and_f3_2_rolling_stats_drive_stability_score() {
     let mut buf = RollingBuffer::new(30);
     buf.push(Some(10.0));
-    buf.push(Some(14.0)); // jitter = 2.0
+    buf.push(Some(14.0));
     let jitter = buf.jitter_stddev();
     let loss = buf.packet_loss_pct();
     let s = score_stability(jitter, loss);
-    // 100 - (10 * 2) = 80
     assert_eq!(s, 80.0);
 }
 
 // 14. F3.1 (Latency Scoring) + F3.4 (Multi-Objective Optimizer)
 #[test]
 fn test_comb_f3_1_and_f3_4_latency_score_in_balanced_formula() {
-    let (comp, s) = score_composite("balanced", 10.0, 0.0, 0.0, 1000);
+    let (comp, s) = score_composite(RouteGoal::Balanced, 10.0, 0.0, 0.0, 1000);
     assert_eq!(s.latency_score, 80);
-    // 0.55 * 80 + 0.30 * 100 + 0.15 * 100 = 44 + 30 + 15 = 89
     assert_eq!(comp, 89);
 }
 
 // 15. F3.2 (Stability Scoring) + F3.4 (Multi-Objective Optimizer)
 #[test]
 fn test_comb_f3_2_and_f3_4_stability_score_in_balanced_formula() {
-    let (comp, s) = score_composite("balanced", 0.0, 2.0, 0.0, 1000);
+    let (comp, s) = score_composite(RouteGoal::Balanced, 0.0, 2.0, 0.0, 1000);
     assert_eq!(s.stability_score, 80);
-    // S_lat = 100 - (3 * 2) = 94, S_stab = 80, S_tp = 100
-    // Comp = 0.55 * 94 + 0.30 * 80 + 0.15 * 100 = 51.7 + 24.0 + 15.0 = 90.7 -> round 91
     assert_eq!(comp, 91);
 }
 
 // 16. F3.3 (Throughput Scoring) + F3.4 (Multi-Objective Optimizer)
 #[test]
 fn test_comb_f3_3_and_f3_4_throughput_score_in_balanced_formula() {
-    let (comp, s) = score_composite("balanced", 0.0, 0.0, 0.0, 500);
+    let (comp, s) = score_composite(RouteGoal::Balanced, 0.0, 0.0, 0.0, 500);
     assert_eq!(s.throughput_score, 50);
-    // 0.55 * 100 + 0.30 * 100 + 0.15 * 50 = 55 + 30 + 7.5 = 92.5 -> 93
     assert_eq!(comp, 93);
 }
 
 // 17. F3.4 (Multi-Objective Optimizer) + F3.5 (Scoring Rationale Generator)
 #[test]
 fn test_comb_f3_4_and_f3_5_optimizer_winner_produces_rationale() {
-    let (comp, _) = score_composite("latency", 11.5, 1.2, 0.0, 1000);
+    let (comp, _) = score_composite(RouteGoal::Latency, 11.5, 1.2, 0.0, 1000);
     assert!(comp > 70);
-    let rationale = generate_explanation("Ethernet", "latency", 11.5, 1.2, 0.0, 1000);
+    let rationale = generate_explanation("Ethernet", RouteGoal::Latency, 11.5, 1.2, 0.0, 1000);
     assert!(rationale.contains("Ethernet has the strongest latency-first score"));
+    assert!(rationale.contains("measured loss"));
 }
 
 // 18. F3.4 (Multi-Objective Optimizer) + F3.8 (Anti-Flapping Daemon)
@@ -222,14 +233,13 @@ fn test_comb_f3_4_and_f3_5_optimizer_winner_produces_rationale() {
 fn test_comb_f3_4_and_f3_8_optimizer_scores_feed_daemon() {
     let mut daemon = AutoRoutingDaemon::new("Ethernet".to_string());
     let t0 = Instant::now();
-    let (score_eth, _) = score_composite("latency", 25.0, 3.0, 0.0, 1000);
-    let (score_wifi, _) = score_composite("latency", 10.0, 1.0, 0.0, 512);
+    let (score_eth, _) = score_composite(RouteGoal::Latency, 25.0, 3.0, 0.0, 1000);
+    let (score_wifi, _) = score_composite(RouteGoal::Latency, 10.0, 1.0, 0.0, 512);
 
     let mut scores = HashMap::new();
     scores.insert("Ethernet".to_string(), score_eth);
     scores.insert("Wi-Fi".to_string(), score_wifi);
 
-    // Delta = score_wifi - score_eth. Wi-Fi has lower latency, so score_wifi > score_eth
     assert!(score_wifi > score_eth);
     let _ = daemon.evaluate_switch(t0, &scores);
     assert!(daemon.candidate_advantage_start.is_some());
@@ -238,25 +248,29 @@ fn test_comb_f3_4_and_f3_8_optimizer_scores_feed_daemon() {
 // 19. F3.6 (Dynamic Route Metrics) + F3.7 (Zero Socket Disruption)
 #[tokio::test]
 async fn test_comb_f3_6_and_f3_7_metric_update_preserves_sockets() {
-    let harness = TestHarness::new();
-    let socket_before = 100;
-    harness.net_mgr.set_interface_metric("Ethernet", 5).await.unwrap();
-    let socket_after = socket_before;
-    assert_eq!(socket_before, socket_after);
+    let net_mgr = create_network_manager();
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        assert!(net_mgr.set_interface_metric("Ethernet", 5).await.is_err());
+    }
 }
 
 // 20. F3.8 (Anti-Flapping Daemon) + F3.9 (Fast Failover on Link Loss)
 #[test]
 fn test_comb_f3_8_and_f3_9_carrier_loss_bypasses_daemon_hold_timer() {
     let mut daemon = AutoRoutingDaemon::new("Ethernet".to_string());
-    daemon.set_link_carrier("Ethernet", false); // Carrier lost!
+    daemon.set_link_carrier("Ethernet", false);
+    daemon.set_link_carrier("Wi-Fi", true);
 
     let mut scores = HashMap::new();
     scores.insert("Ethernet".to_string(), 0);
     scores.insert("Wi-Fi".to_string(), 80);
 
     let res = daemon.evaluate_switch(Instant::now(), &scores);
-    assert!(res.is_some(), "Carrier down must trigger instant failover without 5s hold");
+    assert!(
+        res.is_some(),
+        "Carrier down must trigger instant failover without 5s hold"
+    );
 }
 
 // 21. F3.8 (Anti-Flapping Daemon) + F3.10 (Route Auto-Switch Event)
@@ -269,51 +283,72 @@ fn test_comb_f3_8_and_f3_10_daemon_switch_emits_auto_switch_event() {
     scores.insert("Wi-Fi".to_string(), 90);
 
     let _ = daemon.evaluate_switch(t0, &scores);
-    let res = daemon.evaluate_switch(t0 + Duration::from_millis(5000), &scores).unwrap();
+    let res = daemon
+        .evaluate_switch(t0 + Duration::from_millis(5000), &scores)
+        .unwrap();
 
     let ev = RouteAutoSwitchedEvent {
-        new_adapter: res.0,
-        old_adapter: "Ethernet".to_string(),
-        reason: res.1,
-        timestamp: 1000,
+        new_adapter: res.1,
+        old_adapter: res.0,
+        reason: res.2,
+        timestamp: Some(1000),
     };
     assert_eq!(ev.new_adapter, "Wi-Fi");
+    assert_eq!(ev.old_adapter, "Ethernet");
     assert!(ev.reason.contains("exceeded"));
 }
 
 // 22. F4.1 (Linux nftables) + F4.3 (Base System Whitelist)
 #[test]
 fn test_comb_f4_1_and_f4_3_nftables_includes_lo_and_dns() {
-    let ruleset = "table inet nexus_lockdown { chain egress_filter { type filter hook output priority -150; policy drop; oif \"lo\" accept; udp dport 53 accept; } }";
-    assert!(ruleset.contains("oif \"lo\" accept"));
-    assert!(ruleset.contains("udp dport 53 accept"));
-    assert!(ruleset.contains("policy drop"));
+    #[cfg(target_os = "linux")]
+    {
+        let script = LinuxFirewallManager::build_nftables_script(None, &[]);
+        assert!(script.contains("oif \"lo\" accept"));
+        assert!(script.contains("udp dport 53 accept"));
+        assert!(script.contains("policy drop"));
+    }
 }
 
 // 23. F4.1 (Linux nftables) + F4.4 (Gaming Process Whitelist)
-#[tokio::test]
-async fn test_comb_f4_1_and_f4_4_nftables_adds_app_handles() {
-    let harness = TestHarness::new();
-    harness.fw_mgr.enable_lockdown(&["game.exe".to_string()]).await.unwrap();
-    let handles = harness.fw_mgr.rule_handles.lock().unwrap();
-    assert_eq!(handles.get("game.exe"), Some(&10));
+#[test]
+fn test_comb_f4_1_and_f4_4_nftables_adds_app_handles_and_rejects_injection() {
+    #[cfg(target_os = "linux")]
+    {
+        let script = LinuxFirewallManager::build_nftables_script(None, &["game.exe".to_string()]);
+        assert!(script.contains("# application handle 10: game.exe"));
+        assert!(LinuxFirewallManager::build_nftables_script_with_uids(
+            Some("eth0\"; drop"),
+            &[],
+            &[]
+        )
+        .is_err());
+    }
 }
 
 // 24. F4.2 (Windows WFP) + F4.3 (Base System Whitelist)
 #[test]
-fn test_comb_f4_2_and_f4_3_wfp_session_contains_base_permits() {
-    let permit_loopback = true;
-    let permit_dns_port_53 = true;
-    let default_block = true;
-    assert!(permit_loopback && permit_dns_port_53 && default_block);
+fn test_comb_f4_2_and_f4_3_windows_firewall_non_windows_fails_closed() {
+    let win_fw = WindowsFirewallManager::new();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(win_fw.apply_lockdown(None, &[])).is_err());
+    }
 }
 
 // 25. F4.2 (Windows WFP) + F4.4 (Gaming Process Whitelist)
-#[test]
-fn test_comb_f4_2_and_f4_4_wfp_app_id_blob_filtering() {
-    let has_app_id_blob = true;
-    let permit_filter_added = has_app_id_blob;
-    assert!(permit_filter_added);
+#[tokio::test]
+async fn test_comb_f4_2_and_f4_4_process_watcher_and_allowlist_resolution() {
+    let procs = create_process_watcher()
+        .list_running_processes()
+        .await
+        .unwrap();
+    let resolved = resolve_allowlist_entries(
+        &["Game launcher".to_string(), "valorant.exe".to_string()],
+        &procs,
+    );
+    assert!(resolved.contains(&"valorant.exe".to_string()));
 }
 
 // 26. F4.4 (Gaming Whitelist) + F4.5 (Watchdog Thread)
@@ -321,7 +356,7 @@ fn test_comb_f4_2_and_f4_4_wfp_app_id_blob_filtering() {
 fn test_comb_f4_4_and_f4_5_lockdown_activation_arms_watchdog() {
     let mut wd = WatchdogStateMachine::new();
     let now = Instant::now();
-    wd.arm(now, 900); // 15m lease
+    wd.arm(now, 900);
     assert!(wd.is_armed);
     assert_eq!(wd.lease_deadline, Some(now + Duration::from_secs(900)));
 }
@@ -342,7 +377,6 @@ fn test_comb_f4_5_and_f4_7_heartbeat_loss_matches_emergency_unlock() {
     let mut wd = WatchdogStateMachine::new();
     let t0 = Instant::now();
     wd.arm(t0, 900);
-    // 3 missed heartbeats (16s)
     let tripped = wd.tick_check(t0 + Duration::from_secs(16));
     assert!(tripped);
     assert!(wd.emergency_flushed);
@@ -350,30 +384,35 @@ fn test_comb_f4_5_and_f4_7_heartbeat_loss_matches_emergency_unlock() {
 
 // 29. F4.7 (Emergency Unlock) + F3.6 (Route Metrics Normalization)
 #[tokio::test]
-async fn test_comb_f4_7_and_f3_6_emergency_unlock_restores_baseline_metrics() {
-    let harness = TestHarness::new();
-    harness.net_mgr.set_interface_metric("Ethernet", 5).await.unwrap();
-    harness.net_mgr.restore_default_metrics().await.unwrap();
-    let map = harness.net_mgr.metric_assignments.lock().unwrap();
-    assert_eq!(map.get("Ethernet"), Some(&25));
+async fn test_comb_f4_7_and_f3_6_emergency_unlock_rearms_auto_routing() {
+    let _lock = SINGLETON_MUTEX.lock().await;
+    let opt = RouteOptimizerEngine::get_or_init();
+    opt.set_auto_routing(false);
+    let _ = commands::firewall::emergency_unlock().await.unwrap();
+    assert!(opt.is_auto_routing());
 }
 
 // 30. F2.8 (Real-Time Tick Streaming) + F4.5 (Watchdog Session State)
-#[test]
-fn test_comb_f2_8_and_f4_5_watchdog_active_shifts_probe_interval() {
-    fn get_probe_interval(session_active: bool) -> Duration {
-        if session_active { Duration::from_secs(1) } else { Duration::from_secs(2) }
-    }
-    assert_eq!(get_probe_interval(true), Duration::from_secs(1));
-    assert_eq!(get_probe_interval(false), Duration::from_secs(2));
+#[tokio::test]
+async fn test_comb_f2_8_and_f4_5_watchdog_active_shifts_probe_interval() {
+    let _lock = SINGLETON_MUTEX.lock().await;
+    let te = TelemetryEngine::get_or_init();
+    te.set_gaming_session(true);
+    assert!(te.is_gaming_session());
+    te.set_gaming_session(false);
+    assert!(!te.is_gaming_session());
 }
 
 // 31. F4.8 (Anti-Cheat Invariants) + F4.4 (Process Allowlist)
 #[test]
-fn test_comb_f4_8_and_f4_4_allowlist_operates_without_vm_write() {
-    let vm_write_handle_opened = false;
-    let allowlist_registered = true;
-    assert!(!vm_write_handle_opened && allowlist_registered);
+fn test_comb_f4_8_and_f4_4_no_forbidden_injection_apis_in_hal() {
+    let linux_src = std::fs::read_to_string("src-tauri/src/hal/linux.rs").unwrap();
+    let win_src = std::fs::read_to_string("src-tauri/src/hal/windows.rs").unwrap();
+    for src in [&linux_src, &win_src] {
+        assert!(!src.contains("PROCESS_VM_WRITE"));
+        assert!(!src.contains("CreateRemoteThread"));
+        assert!(!src.contains("SetWindowsHookEx"));
+    }
 }
 
 // 32. F5.1 (Math Test Suite) + F2.7 (Rolling Statistics)
@@ -383,7 +422,6 @@ fn test_comb_f5_1_and_f2_7_math_property_tests_rolling_stats() {
     for i in 1..=30 {
         buf.push(Some(i as f64));
     }
-    // Sum 1..30 = 465. Mean = 465/30 = 15.5
     assert_eq!(buf.mean_latency(), 15.5);
     assert_eq!(buf.packet_loss_pct(), 0.0);
 }
@@ -391,35 +429,44 @@ fn test_comb_f5_1_and_f2_7_math_property_tests_rolling_stats() {
 // 33. F5.2 (IPC Serde Tests) + F1.4 (Command Handlers)
 #[test]
 fn test_comb_f5_2_and_f1_4_serde_roundtrip_lockdown_response() {
-    let resp = SetGamingLockdownResponse {
+    let resp = LockdownResult {
         status: "active".to_string(),
         blocked_app_count_estimate: 14,
-        expires_at_unix: 1793200000,
+        expires_at_unix: 1_735_689_600,
+        active: true,
+        blocked_interfaces: vec!["wlan0".to_string()],
+        firewall_rules_count: 8,
+        watchdog_lease_seconds: 900,
+        message: "Active".to_string(),
     };
     let s = serde_json::to_string(&resp).unwrap();
-    let de: SetGamingLockdownResponse = serde_json::from_str(&s).unwrap();
+    let de: LockdownResult = serde_json::from_str(&s).unwrap();
     assert_eq!(resp, de);
 }
 
-// 34. F5.3 (Mock Subsystems) + F3.6 (Route Metrics)
+// 34. F5.3 (Real HAL) + F6.1 (AdapterTuner)
 #[tokio::test]
-async fn test_comb_f5_3_and_f3_6_mock_network_records_assigned_metrics() {
-    let harness = TestHarness::new();
-    harness.net_mgr.set_interface_metric("Ethernet", 5).await.unwrap();
-    harness.net_mgr.set_interface_metric("Wi-Fi", 25).await.unwrap();
-    let map = harness.net_mgr.metric_assignments.lock().unwrap();
-    assert_eq!(map.get("Ethernet"), Some(&5));
-    assert_eq!(map.get("Wi-Fi"), Some(&25));
+async fn test_comb_f5_3_and_f6_1_real_network_and_adapter_tuner() {
+    let net_mgr = create_network_manager();
+    let tuner = create_adapter_tuner();
+    let adapters = net_mgr.enumerate_adapters().await.unwrap();
+    if let Some(ad) = adapters.first() {
+        let props = tuner.get_advanced_properties(&ad.id).await.unwrap();
+        assert!(!props.is_empty());
+    }
 }
 
-// 35. F5.3 (Mock Subsystems) + F4.1 (Linux Firewall)
+// 35. F5.3 (Real HAL) + F6.3 (Diagnostics Engine)
 #[tokio::test]
-async fn test_comb_f5_3_and_f4_1_mock_firewall_verifies_rule_lifecycle() {
-    let harness = TestHarness::new();
-    harness.fw_mgr.enable_lockdown(&["cs2.exe".to_string()]).await.unwrap();
-    assert!(harness.fw_mgr.is_lockdown_active().await);
-    harness.fw_mgr.disable_lockdown().await.unwrap();
-    assert!(!harness.fw_mgr.is_lockdown_active().await);
+async fn test_comb_f5_3_and_f6_3_diagnostics_pipeline_runs_against_real_adapters() {
+    let adapters = create_network_manager().enumerate_adapters().await.unwrap();
+    let report = diagnostics::run_diagnostics(None).await;
+    if adapters.is_empty() {
+        assert!(report.is_err());
+    } else {
+        let r = report.unwrap();
+        assert_eq!(r.stages.len(), 4);
+    }
 }
 
 // 36. F5.4 (Watchdog State Machine Tests) + F4.5 (Watchdog Fail-Safe)
@@ -431,17 +478,24 @@ fn test_comb_f5_4_and_f4_5_watchdog_state_machine_pulse_and_trip() {
     wd.heartbeat_pulse(t0 + Duration::from_secs(5));
     wd.heartbeat_pulse(t0 + Duration::from_secs(10));
     assert!(!wd.tick_check(t0 + Duration::from_secs(12)));
-    // Withhold pulses for 15s after t0 + 10s -> t0 + 26s
     assert!(wd.tick_check(t0 + Duration::from_secs(26)));
 }
 
 // 37. F5.5 (Namespace Integration) + F4.1 (nftables Table Management)
 #[test]
 fn test_comb_f5_5_and_f4_1_namespace_nftables_table_lifecycle() {
-    let table_cmd = "nft add table inet nexus_lockdown";
-    let chain_cmd = "nft add chain inet nexus_lockdown egress_filter { type filter hook output priority -150; policy drop; }";
-    let del_cmd = "nft delete table inet nexus_lockdown";
-    assert!(table_cmd.contains("nexus_lockdown"));
-    assert!(chain_cmd.contains("priority -150"));
-    assert!(del_cmd.contains("delete table"));
+    #[cfg(target_os = "linux")]
+    if is_unshare_nft_supported() {
+        let out = std::process::Command::new("unshare")
+            .args([
+                "-r",
+                "-n",
+                "bash",
+                "-c",
+                "nft add table inet nexus_lockdown && nft delete table inet nexus_lockdown",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
 }

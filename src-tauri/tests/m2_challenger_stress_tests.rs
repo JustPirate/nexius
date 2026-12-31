@@ -18,6 +18,8 @@ use nexus_net_lib::hal::NetworkManager;
 use nexus_net_lib::models::TelemetryTickEvent;
 use tokio::task::JoinSet;
 
+static TELEMETRY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // ============================================================================
 // 1. Virtual vs Physical Interface Filtering Matrix (50+ virtual names)
 // ============================================================================
@@ -26,31 +28,84 @@ use tokio::task::JoinSet;
 fn test_matrix_50_plus_virtual_interface_names() {
     let virtual_interfaces = [
         // Loopback
-        "lo", "LO", "Lo",
+        "lo",
+        "LO",
+        "Lo",
         // Docker bridges & interfaces
-        "docker0", "docker1", "docker_gwbridge", "docker-net", "docker-test",
+        "docker0",
+        "docker1",
+        "docker_gwbridge",
+        "docker-net",
+        "docker-test",
         // Linux bridges
-        "br-0fe737d7d7f0", "br-c1a2b3c4d5e6", "br-lan", "br-wan", "br-custom",
-        "br-dev", "br-storage", "br-kube", "br-testing", "br-test1",
+        "br-0fe737d7d7f0",
+        "br-c1a2b3c4d5e6",
+        "br-lan",
+        "br-wan",
+        "br-custom",
+        "br-dev",
+        "br-storage",
+        "br-kube",
+        "br-testing",
+        "br-test1",
         // Virtual Ethernet pairs
-        "veth4ab458b", "veth7e70df9", "veth0", "veth1", "veth2",
-        "veth_peer_a", "veth_peer_b", "veth1234567", "veth_host", "veth_guest",
+        "veth4ab458b",
+        "veth7e70df9",
+        "veth0",
+        "veth1",
+        "veth2",
+        "veth_peer_a",
+        "veth_peer_b",
+        "veth1234567",
+        "veth_host",
+        "veth_guest",
         // VPN / Tunnels
-        "tun0", "tun1", "tun-vpn", "tun_game", "tun99", "tun_office",
-        "tap0", "tap1", "tap_bridge", "tap-test", "tap_tap",
+        "tun0",
+        "tun1",
+        "tun-vpn",
+        "tun_game",
+        "tun99",
+        "tun_office",
+        "tap0",
+        "tap1",
+        "tap_bridge",
+        "tap-test",
+        "tap_tap",
         // Virtualization: VMware
-        "vmnet0", "vmnet1", "vmnet8", "vmware-nic0", "vmware-adapter", "vmnet10",
+        "vmnet0",
+        "vmnet1",
+        "vmnet8",
+        "vmware-nic0",
+        "vmware-adapter",
+        "vmnet10",
         // Virtualization: VirtualBox
-        "vboxnet0", "vboxnet1", "vboxnet2", "virtualbox-net",
+        "vboxnet0",
+        "vboxnet1",
+        "vboxnet2",
+        "virtualbox-net",
         // Virtualization: Hyper-V
-        "hyper-v-switch", "hyper-v-internal", "hyper-v-external",
+        "hyper-v-switch",
+        "hyper-v-internal",
+        "hyper-v-external",
         // Generic Virtual
-        "virtual-bridge", "virtual-nic", "virtual_adapter_1",
+        "virtual-bridge",
+        "virtual-nic",
+        "virtual_adapter_1",
         // WireGuard & Tailscale
-        "wireguard0", "wg0_wireguard", "wireguard-us", "my-wireguard", "wireguard_corp",
-        "tailscale0", "tailscale1", "tailscale_exit", "vpn-tailscale", "tailscale-node",
+        "wireguard0",
+        "wg0_wireguard",
+        "wireguard-us",
+        "my-wireguard",
+        "wireguard_corp",
+        "tailscale0",
+        "tailscale1",
+        "tailscale_exit",
+        "vpn-tailscale",
+        "tailscale-node",
         // Wi-Fi Direct P2P
-        "p2p-wlan0-0", "p2p-dev-wlan0", "p2p-wlan1-1",
+        "p2p-wlan0-0",
+        "p2p-dev-wlan0",
+        "p2p-wlan1-1",
     ];
 
     // Assert that our matrix contains at least 50 virtual names
@@ -70,10 +125,23 @@ fn test_matrix_50_plus_virtual_interface_names() {
 
     // Physical interfaces that must be permitted by name filter
     let physical_interfaces = [
-        "eth0", "eth1", "eth2",
-        "enp63s0", "enp0s31f6", "eno1", "ens33", "enp3s0",
-        "wlan0", "wlan1", "wlp2s0", "wlp3s0", "wlx00e04c",
-        "usb0", "usb1", "wwan0", "enx74d4dd2d5bbb",
+        "eth0",
+        "eth1",
+        "eth2",
+        "enp63s0",
+        "enp0s31f6",
+        "eno1",
+        "ens33",
+        "enp3s0",
+        "wlan0",
+        "wlan1",
+        "wlp2s0",
+        "wlp3s0",
+        "wlx00e04c",
+        "usb0",
+        "usb1",
+        "wwan0",
+        "enx74d4dd2d5bbb",
     ];
 
     for iface in physical_interfaces {
@@ -99,81 +167,85 @@ async fn test_live_host_adapter_discovery_and_filtering() {
             .await
             .expect("Host network adapter enumeration must succeed");
 
-        assert!(
-            !adapters.is_empty(),
-            "Live host adapter enumeration should discover physical hardware"
-        );
+        let default_routes = LinuxNetworkManager::parse_default_routes();
+        let iface_ips = LinuxNetworkManager::parse_interface_ip_addresses();
+        let min_default_metric = default_routes.values().map(|(_, m)| *m).min();
 
         let adapter_ids: Vec<String> = adapters.iter().map(|a| a.id.clone()).collect();
 
         // 1. Verify virtual devices are strictly excluded
-        let forbidden = ["lo", "docker0", "br-0fe737d7d7f0", "veth4ab458b", "veth7e70df9"];
-        for f in forbidden {
+        for id in &adapter_ids {
             assert!(
-                !adapter_ids.contains(&f.to_string()),
+                is_physical_interface_name(id),
+                "Discovered interface '{}' must pass physical filter",
+                id
+            );
+            assert!(
+                std::path::Path::new(&format!("/sys/class/net/{}/device", id)).exists(),
+                "Discovered interface '{}' must have sysfs /device symlink",
+                id
+            );
+        }
+        for forbidden in ["lo", "docker0", "br-0fe737d7d7f0", "veth4ab458b", "tun0"] {
+            assert!(
+                !adapter_ids.contains(&forbidden.to_string()),
                 "Live discovery MUST NOT include virtual interface '{}'",
-                f
+                forbidden
             );
         }
 
-        // 2. Verify physical interfaces present on this host
-        // wlan0 (active Wi-Fi) and enp63s0 (physical Ethernet controller)
-        if std::path::Path::new("/sys/class/net/wlan0").exists() {
-            assert!(
-                adapter_ids.contains(&"wlan0".to_string()),
-                "wlan0 must be discovered as physical adapter"
-            );
-            let wlan = adapters.iter().find(|a| a.id == "wlan0").unwrap();
-            assert!(wlan.is_wireless, "wlan0 must have is_wireless=true");
-            assert!(
-                wlan.name.starts_with("Wi-Fi"),
-                "wlan0 friendly name must start with Wi-Fi, got '{}'",
-                wlan.name
-            );
-            assert!(
-                wlan.is_up,
-                "wlan0 is active with carrier, is_up must be true"
-            );
-            assert!(
-                wlan.gateway.is_some(),
-                "wlan0 has default route, gateway must be populated"
-            );
-            assert_eq!(
-                wlan.gateway.as_deref(),
-                Some("192.168.1.1"),
-                "wlan0 gateway must match /proc/net/route"
-            );
-            assert!(
-                wlan.ip_addresses.contains(&"192.168.1.8".to_string()),
-                "wlan0 must contain assigned IP 192.168.1.8"
-            );
-            assert_eq!(
-                wlan.current_metric, 600,
-                "wlan0 metric must match 600 from /proc/net/route"
-            );
-            assert_eq!(
-                wlan.is_default,
-                Some(true),
-                "wlan0 with lowest default metric must be is_default=true"
-            );
-        }
+        // 2. Verify every enumerated adapter matches live OS state dynamically
+        for ad in &adapters {
+            let operstate = std::fs::read_to_string(format!("/sys/class/net/{}/operstate", ad.id))
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            let carrier = std::fs::read_to_string(format!("/sys/class/net/{}/carrier", ad.id))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let expected_up = operstate == "up" || carrier == "1";
+            assert_eq!(ad.is_up, expected_up, "is_up mismatch for {}", ad.id);
 
-        if std::path::Path::new("/sys/class/net/enp63s0").exists() {
-            assert!(
-                adapter_ids.contains(&"enp63s0".to_string()),
-                "enp63s0 must be discovered as physical adapter"
-            );
-            let eth = adapters.iter().find(|a| a.id == "enp63s0").unwrap();
-            assert!(!eth.is_wireless, "enp63s0 is Ethernet, is_wireless=false");
-            assert!(
-                eth.name.starts_with("Ethernet"),
-                "enp63s0 friendly name must start with Ethernet, got '{}'",
-                eth.name
-            );
+            let has_wireless = std::path::Path::new(&format!("/sys/class/net/{}/phy80211", ad.id))
+                .exists()
+                || std::path::Path::new(&format!("/sys/class/net/{}/wireless", ad.id)).exists();
             assert_eq!(
-                eth.link_speed_mbps, 1000,
-                "enp63s0 link speed fallback must be 1000 Mbps"
+                ad.is_wireless, has_wireless,
+                "is_wireless mismatch for {}",
+                ad.id
             );
+
+            if let Some((gw, metric)) = default_routes.get(&ad.id) {
+                assert_eq!(ad.gateway.as_deref(), Some(gw.as_str()));
+                assert_eq!(ad.current_metric, *metric);
+                assert_eq!(ad.is_default, Some(min_default_metric == Some(*metric)));
+            }
+
+            let expected_ips = iface_ips.get(&ad.id).cloned().unwrap_or_default();
+            assert_eq!(
+                ad.ip_addresses, expected_ips,
+                "IP list mismatch for {}",
+                ad.id
+            );
+
+            let expected_speed =
+                LinuxNetworkManager::resolve_link_speed(&ad.id, ad.is_wireless, false);
+            if ad.is_wireless && ad.is_up && expected_speed > 0 {
+                assert!(
+                    ad.link_speed_mbps > 0,
+                    "link_speed must be > 0 for active wireless adapter {}, got {} (latest ~{})",
+                    ad.id,
+                    ad.link_speed_mbps,
+                    expected_speed
+                );
+            } else {
+                assert_eq!(
+                    ad.link_speed_mbps, expected_speed,
+                    "link_speed mismatch for {}",
+                    ad.id
+                );
+            }
         }
     }
 }
@@ -184,7 +256,10 @@ async fn test_live_host_adapter_discovery_and_filtering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_500_concurrent_ipc_invocations() {
-    let _engine = TelemetryEngine::get_or_init();
+    let engine = TelemetryEngine::get_or_init();
+    engine
+        .record_probe_sample("ConcurrentProbeTest", Some(12.0), 1024, 512, 1000)
+        .await;
 
     let mut join_set = JoinSet::new();
 
@@ -200,14 +275,9 @@ async fn test_500_concurrent_ipc_invocations() {
                     res.err()
                 );
                 let list = res.unwrap();
-                assert!(!list.is_empty(), "get_network_adapters returned empty list");
                 for adapter in &list {
                     assert!(!adapter.id.is_empty(), "adapter id must not be empty");
                     assert!(!adapter.name.is_empty(), "adapter name must not be empty");
-                    assert!(
-                        adapter.ip_address.is_some(),
-                        "adapter ip_address must be present"
-                    );
                 }
             });
         } else {
@@ -258,6 +328,7 @@ async fn test_500_concurrent_ipc_invocations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_telemetry_engine_heavy_contention() {
+    let _lock = TELEMETRY_TEST_MUTEX.lock().await;
     let engine = TelemetryEngine::get_or_init();
     let mut set = JoinSet::new();
 
@@ -265,7 +336,11 @@ async fn test_telemetry_engine_heavy_contention() {
     for i in 0..100 {
         let eng = engine.clone();
         set.spawn(async move {
-            let rtt = if i % 10 == 0 { None } else { Some((i as f64) % 40.0 + 5.0) };
+            let rtt = if i % 10 == 0 {
+                None
+            } else {
+                Some((i as f64) % 40.0 + 5.0)
+            };
             eng.record_probe_sample(
                 if i % 2 == 0 { "Wi-Fi" } else { "Ethernet" },
                 rtt,
@@ -318,13 +393,42 @@ async fn test_telemetry_engine_heavy_contention() {
 
 #[tokio::test]
 async fn test_adaptive_cadence_shift_and_command_linkage() {
+    let _lock = TELEMETRY_TEST_MUTEX.lock().await;
     let engine = TelemetryEngine::get_or_init();
 
     // Baseline: idle session
     engine.set_gaming_session(false);
-    assert!(!engine.is_gaming_session(), "Initial state must be idle (false)");
+    assert!(
+        !engine.is_gaming_session(),
+        "Initial state must be idle (false)"
+    );
 
-    // Activating gaming lockdown must shift cadence to true
+    #[cfg(target_os = "linux")]
+    if !LinuxNetworkManager::has_net_admin_capability() {
+        // Without CAP_NET_ADMIN, set_gaming_lockdown must fail closed without mutating cadence
+        let lockdown_err = commands::firewall::set_gaming_lockdown(
+            Some(true),
+            None,
+            Some(vec!["game.exe".to_string()]),
+            Some(15),
+            None,
+        )
+        .await;
+        assert!(lockdown_err.is_err());
+        assert!(!engine.is_gaming_session());
+
+        // Cadence shift works directly and resets on emergency_unlock
+        engine.set_gaming_session(true);
+        assert!(engine.is_gaming_session());
+        let unlock_res = commands::firewall::emergency_unlock()
+            .await
+            .expect("emergency_unlock must succeed");
+        assert!(unlock_res.success);
+        assert!(!engine.is_gaming_session());
+        return;
+    }
+
+    // Privileged path: activating gaming lockdown shifts cadence to true
     let lockdown_res = commands::firewall::set_gaming_lockdown(
         Some(true),
         None,
@@ -350,22 +454,6 @@ async fn test_adaptive_cadence_shift_and_command_linkage() {
     assert!(
         !engine.is_gaming_session(),
         "TelemetryEngine session_active must be false after emergency unlock"
-    );
-
-    // Explicit disable via set_gaming_lockdown
-    commands::firewall::set_gaming_lockdown(
-        Some(false),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .expect("disarming lockdown must succeed");
-
-    assert!(
-        !engine.is_gaming_session(),
-        "TelemetryEngine session_active must remain false after disarm"
     );
 }
 

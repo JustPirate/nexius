@@ -132,6 +132,9 @@ pub fn create_pinned_udp_socket(config: &InterfacePinConfig) -> std::io::Result<
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF, SOCKET, SOCKET_ERROR,
+        };
 
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
@@ -150,15 +153,18 @@ pub fn create_pinned_udp_socket(config: &InterfacePinConfig) -> std::io::Result<
         if config.ifindex > 0 {
             let raw_sock = socket.as_raw_socket();
             let net_order_index: u32 = config.ifindex.to_be();
-            unsafe {
-                // Winsock setsockopt IPPROTO_IP (0), IP_UNICAST_IF (31)
-                libc::setsockopt(
-                    raw_sock as _,
-                    0,  // IPPROTO_IP
-                    31, // IP_UNICAST_IF
-                    &net_order_index as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&net_order_index) as libc::socklen_t,
-                );
+            let optval = net_order_index.to_ne_bytes();
+            let ret = unsafe {
+                setsockopt(
+                    SOCKET(raw_sock as usize),
+                    IPPROTO_IP.0,
+                    IP_UNICAST_IF,
+                    Some(&optval),
+                )
+            };
+            if ret == SOCKET_ERROR {
+                let err = unsafe { WSAGetLastError().0 };
+                return Err(std::io::Error::from_raw_os_error(err));
             }
         }
 
@@ -275,15 +281,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mock_prober_execution_loopback() {
-        // Create a mock DNS server on loopback
+    async fn test_prober_execution_loopback() {
+        // Create a local UDP DNS responder on loopback
         let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server_socket.local_addr().unwrap();
 
         let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let prober = UdpProber::new(client_socket, Some(server_addr));
 
-        // Spawn mock responder
+        // Spawn loopback responder
         let responder = tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (len, peer) = server_socket.recv_from(&mut buf).await.unwrap();

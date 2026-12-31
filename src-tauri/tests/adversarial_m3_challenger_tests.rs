@@ -79,34 +79,11 @@ async fn test_empirical_route_switch_state_sync_and_metric_assignment() {
         Some("Ethernet".to_string())
     );
 
-    // 3. Verify HAL metric assignments via MockNetworkManager
-    use nexus_net_lib::hal::MockNetworkManager;
-    let mock_mgr = MockNetworkManager::new();
-    // Simulate what execute_route_switch does:
-    mock_mgr.set_interface_metric(&new_ad, 5).await.unwrap();
-    if old_ad != new_ad {
-        mock_mgr.set_interface_metric(&old_ad, 25).await.unwrap();
+    // 3. Verify HAL singleton rejects unprivileged metric mutations
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(net_mgr.set_interface_metric(&new_ad, 5).await.is_err());
     }
-
-    {
-        let assignments = mock_mgr.metric_assignments.lock().unwrap();
-        assert_eq!(
-            assignments.get("Wi-Fi"),
-            Some(&5),
-            "New adapter Wi-Fi must receive priority metric 5"
-        );
-        assert_eq!(
-            assignments.get("Ethernet"),
-            Some(&25),
-            "Old adapter Ethernet must receive demoted metric 25"
-        );
-    }
-
-    let adapters = mock_mgr.enumerate_adapters().await.unwrap();
-    let wifi_info = adapters.iter().find(|a| a.name == "Wi-Fi").unwrap();
-    let eth_info = adapters.iter().find(|a| a.name == "Ethernet").unwrap();
-    assert_eq!(wifi_info.current_metric, 5);
-    assert_eq!(eth_info.current_metric, 25);
 
     // 4. Verify RouteAutoSwitchedEvent structure
     let event = RouteAutoSwitchedEvent {
@@ -327,16 +304,20 @@ async fn test_empirical_emergency_unlock_re_arms_auto_routing() {
     engine.set_auto_routing(false);
     assert!(!engine.is_auto_routing());
 
-    // Apply manual preferred route
-    let apply_res = apply_preferred_route("Wi-Fi".to_string(), Some(true)).await;
-    assert!(apply_res.is_ok());
+    // Without CAP_NET_ADMIN, apply_preferred_route fails closed
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(apply_preferred_route("Wi-Fi".to_string(), Some(true))
+            .await
+            .is_err());
+    }
 
     // Trigger emergency unlock
     let unlock_res = emergency_unlock()
         .await
         .expect("Emergency unlock must succeed");
     assert!(unlock_res.success);
-    assert!(unlock_res.metrics_restored);
+    assert!(unlock_res.cleared);
 
     // Verify auto routing was re-armed
     assert!(
@@ -394,30 +375,16 @@ async fn test_empirical_high_concurrency_race_condition_stress() {
 
 #[tokio::test]
 async fn test_empirical_double_mutation_guard_on_identical_adapters() {
-    let mock_mgr = nexus_net_lib::hal::MockNetworkManager::new();
-
-    // Setup initial metrics: Ethernet = 25
-    mock_mgr.set_interface_metric("Ethernet", 25).await.unwrap();
-
-    // If an engine or caller invokes route switch with identical adapters:
-    let new_adapter = "Ethernet";
-    let old_adapter = "Ethernet";
-
-    // Replicating the guarded logic in execute_route_switch:
-    mock_mgr.set_interface_metric(new_adapter, 5).await.unwrap();
-    if old_adapter != new_adapter {
-        mock_mgr
-            .set_interface_metric(old_adapter, 25)
-            .await
-            .unwrap();
-    }
-
-    // Invariant: Because old_adapter == new_adapter, metric 5 MUST NOT be overwritten to 25!
-    let assignments = mock_mgr.metric_assignments.lock().unwrap();
+    let _lock = SINGLETON_TEST_MUTEX.lock().await;
+    let engine = RouteOptimizerEngine::get_or_init();
+    engine.notify_manual_switch("Ethernet", "Init".into()).await;
+    engine
+        .execute_route_switch("Ethernet", "Ethernet", "Self-check".into())
+        .await;
+    assert_eq!(engine.get_active_adapter().await, "Ethernet");
     assert_eq!(
-        assignments.get("Ethernet"),
-        Some(&5),
-        "Double mutation prevented: preferred metric 5 was preserved"
+        engine.get_previous_adapter().await,
+        Some("Ethernet".to_string())
     );
 }
 
@@ -489,43 +456,224 @@ fn test_empirical_extreme_five_way_tie_starvation_stress() {
 }
 
 // ============================================================================
-// 9. Linux Network Manager Direct Simulation Mode & Baseline Restoration
+// 9. Linux Network Manager Privilege Boundary, Netlink Route Steering & Baseline Restoration
 // ============================================================================
 
 #[tokio::test]
-async fn test_empirical_linux_network_manager_simulation_mode_and_baseline_restoration() {
+async fn test_empirical_linux_network_manager_privilege_and_unshare_netlink() {
     #[cfg(target_os = "linux")]
     {
         use nexus_net_lib::hal::linux::LinuxNetworkManager;
-        let mgr = LinuxNetworkManager::new();
 
-        // 1. Initial enumeration captures baseline
-        let adapters = mgr.enumerate_adapters().await.unwrap();
-        assert!(!adapters.is_empty());
-        let test_adapter = &adapters[0].name;
+        if !LinuxNetworkManager::has_net_admin_capability() {
+            let mgr = LinuxNetworkManager::new();
+            let adapters = mgr.enumerate_adapters().await.unwrap();
+            if let Some(ad) = adapters.first() {
+                assert!(
+                    mgr.set_interface_metric(&ad.name, 5).await.is_err(),
+                    "Unprivileged set_interface_metric must return Err"
+                );
+            }
 
-        // 2. Set interface metric in simulation mode
-        mgr.set_interface_metric(test_adapter, 5).await.unwrap();
-        {
-            let assignments = mgr.metric_assignments.lock().unwrap();
-            assert_eq!(
-                assignments.get(test_adapter),
-                Some(&5),
-                "Assigned metric 5 must be recorded in simulation mode"
-            );
+            // Execute privileged Netlink metric steering in isolated unshare -r -n namespace
+            let unshare_ok = std::process::Command::new("unshare")
+                .args(["-r", "-n", "true"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if unshare_ok {
+                let exe = std::env::current_exe().unwrap();
+                let setup_cmd = "ip link set lo up && ip link add eth0 type dummy && ip link set eth0 up && ip addr add 192.0.2.2/24 dev eth0 && ip route add default via 192.0.2.1 dev eth0 metric 25 && exec \"$@\"";
+                let out = std::process::Command::new("unshare")
+                    .args(["-r", "-n", "bash", "-c", setup_cmd, "--"])
+                    .arg(&exe)
+                    .arg("test_empirical_linux_network_manager_privilege_and_unshare_netlink")
+                    .arg("--exact")
+                    .arg("--nocapture")
+                    .env("NEXUS_IN_UNSHARE", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "unshare netlink subtest failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
         }
 
-        // 3. Restore default metrics
-        mgr.restore_default_metrics().await.unwrap();
+        // Inside unshare -r -n with dummy interface eth0 & default route metric 25
+        let mgr = LinuxNetworkManager::new();
         {
-            let assignments = mgr.metric_assignments.lock().unwrap();
-            let base = mgr.baseline_metrics.lock().unwrap();
-            let expected_baseline = base.get(test_adapter).copied().unwrap();
-            assert_eq!(
-                assignments.get(test_adapter),
-                Some(&expected_baseline),
-                "Assigned metric must be restored to baseline metric in simulation mode"
-            );
+            mgr.adapter_ifnames
+                .lock()
+                .unwrap()
+                .insert("Ethernet".to_string(), "eth0".to_string());
+            mgr.adapter_ifnames
+                .lock()
+                .unwrap()
+                .insert("eth0".to_string(), "eth0".to_string());
+            mgr.adapter_gateways
+                .lock()
+                .unwrap()
+                .insert("Ethernet".to_string(), "192.0.2.1".to_string());
+            mgr.adapter_gateways
+                .lock()
+                .unwrap()
+                .insert("eth0".to_string(), "192.0.2.1".to_string());
+            mgr.baseline_metrics
+                .lock()
+                .unwrap()
+                .insert("eth0".to_string(), 25);
+        }
+
+        mgr.set_interface_metric("Ethernet", 5)
+            .await
+            .expect("Real Netlink RTM_NEWROUTE must succeed in unshare namespace");
+        assert_eq!(
+            mgr.metric_assignments.lock().unwrap().get("Ethernet"),
+            Some(&5)
+        );
+        let proc_route = std::fs::read_to_string("/proc/net/route").unwrap();
+        assert!(
+            proc_route.lines().any(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                f.len() >= 7 && f[0] == "eth0" && f[1] == "00000000" && f[6] == "5"
+            }),
+            "Kernel /proc/net/route must contain eth0 default route with metric 5:\n{}",
+            proc_route
+        );
+
+        mgr.restore_default_metrics()
+            .await
+            .expect("Real Netlink baseline restore must succeed in unshare namespace");
+        assert_eq!(
+            mgr.metric_assignments.lock().unwrap().get("eth0"),
+            Some(&25)
+        );
+        let restored_route = std::fs::read_to_string("/proc/net/route").unwrap();
+        assert!(
+            !restored_route.lines().any(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                f.len() >= 7 && f[0] == "eth0" && f[1] == "00000000" && f[6] == "5"
+            }),
+            "Stale metric 5 route must be deleted after restore_default_metrics():\n{}",
+            restored_route
+        );
+        assert!(
+            restored_route.lines().any(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                f.len() >= 7 && f[0] == "eth0" && f[1] == "00000000" && f[6] == "25"
+            }),
+            "Baseline metric 25 route must be present after restore_default_metrics():\n{}",
+            restored_route
+        );
+    }
+}
+
+// ============================================================================
+// 10. Gate 2 Regression Tests (Traversal, Slug Collision, Adaptive Probes)
+// ============================================================================
+
+#[tokio::test]
+async fn test_gate2_path_traversal_and_ifname_validation_rejection() {
+    #[cfg(target_os = "linux")]
+    {
+        use nexus_net_lib::hal::linux::{validate_interface_name, LinuxAdapterTuner};
+        use nexus_net_lib::hal::AdapterTuner;
+
+        assert!(validate_interface_name("..").is_err());
+        assert!(validate_interface_name(".").is_err());
+        assert!(validate_interface_name(".hidden").is_err());
+        assert!(validate_interface_name("eth0/..").is_err());
+        assert!(validate_interface_name("eth0").is_ok());
+
+        let tuner = LinuxAdapterTuner::new();
+        assert!(
+            tuner.get_advanced_properties("..").await.is_err(),
+            "LinuxAdapterTuner must reject '..' traversal adapter id"
+        );
+        assert!(
+            tuner.get_advanced_properties("../eth0").await.is_err(),
+            "LinuxAdapterTuner must reject '../eth0' traversal adapter id"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_gate2_saved_profile_delete_slug_collision_protection() {
+    let _lock = SINGLETON_TEST_MUTEX.lock().await;
+
+    struct ConfigDirGuard {
+        prev: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("NEXUS_NET_CONFIG_DIR", v),
+                None => std::env::remove_var("NEXUS_NET_CONFIG_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nexus_net_m3_slug_guard_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let prev = std::env::var_os("NEXUS_NET_CONFIG_DIR");
+    std::env::set_var("NEXUS_NET_CONFIG_DIR", &tmp_dir);
+    let _guard = ConfigDirGuard {
+        prev,
+        dir: tmp_dir.clone(),
+    };
+
+    let json = r#"{
+        "name": "FPS Pro",
+        "version": "1.0.0",
+        "game": "cs2.exe",
+        "recommended_objective": "latency",
+        "suggested_allowlist": ["cs2.exe"]
+    }"#;
+    nexus_net_lib::models::SavedProfile::import_json(json)
+        .expect("import_json should save 'FPS Pro'");
+
+    // "FPS/Pro" sanitizes to the same slug filename ("FPS_Pro.json"), so delete_by_name must NOT delete "FPS Pro"
+    let collision_del = nexus_net_lib::models::SavedProfile::delete_by_name("FPS/Pro");
+    assert!(
+        collision_del.is_err(),
+        "Deleting non-existent colliding slug 'FPS/Pro' must return Err"
+    );
+
+    let remaining = nexus_net_lib::models::SavedProfile::list_from_disk().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].name, "FPS Pro");
+
+    nexus_net_lib::models::SavedProfile::delete_by_name("FPS Pro")
+        .expect("Deleting exact profile name 'FPS Pro' must succeed");
+    assert!(nexus_net_lib::models::SavedProfile::list_from_disk()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn test_gate2_telemetry_adaptive_probes_disabled_keeps_base_cadence() {
+    let engine = nexus_net_lib::engine::telemetry::TelemetryEngine::new();
+    engine.set_gaming_session(true);
+    assert_eq!(engine.probe_cadence(), Duration::from_millis(1000));
+
+    engine.set_adaptive_probes(false);
+    assert!(!engine.is_adaptive_probes());
+    assert_eq!(
+        engine.probe_cadence(),
+        Duration::from_millis(2000),
+        "Disabling adaptive probes must keep 2000ms cadence even during gaming"
+    );
 }

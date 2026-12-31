@@ -9,19 +9,94 @@ pub mod engine;
 pub mod hal;
 pub mod models;
 
+#[cfg(test)]
+pub(crate) fn test_global_state_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn initialize_telemetry_and_optimizer_from_config(
+    te: std::sync::Arc<engine::TelemetryEngine>,
+    opt: std::sync::Arc<engine::RouteOptimizerEngine>,
+    handle: Option<tauri::AppHandle>,
+    cfg: Option<models::AppConfig>,
+) -> tokio::task::JoinHandle<()> {
+    if let Some(h) = handle {
+        te.set_app_handle(h).await;
+    }
+
+    if let Some(ref c) = cfg {
+        let adaptive_probes = c.settings.get("adaptiveProbes").copied().unwrap_or(true);
+        te.set_adaptive_probes(adaptive_probes);
+        opt.set_auto_routing(c.auto_route);
+        opt.set_goal(models::RouteGoal::parse(&c.optimizer_goal))
+            .await;
+    }
+
+    // Complete initial adapter enumeration and RouteOptimizerEngine reconciliation BEFORE
+    // restoring persisted preferred_network or starting the background probe loop.
+    let discovered = te.refresh_adapters().await.unwrap_or_default();
+
+    if let Some(ref c) = cfg {
+        let preferred_network = c.preferred_network.trim();
+        if !preferred_network.is_empty() {
+            if let Some(matched) = discovered
+                .iter()
+                .find(|a| a.name == preferred_network || a.id == preferred_network)
+            {
+                opt.notify_manual_switch(
+                    &matched.name,
+                    "Restored persisted preferred network from config".to_string(),
+                )
+                .await;
+            }
+        }
+    }
+
+    engine::TelemetryEngine::start_background_loop(te)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            // Initialize Background TelemetryEngine
+            // Reconcile any stale nftables lockdown table from a prior crash
+            #[cfg(target_os = "linux")]
+            hal::LinuxFirewallManager::reconcile_startup();
+
+            // Initialize Background TelemetryEngine & RouteOptimizerEngine sequentially
             let te = engine::TelemetryEngine::get_or_init();
+            let opt = engine::RouteOptimizerEngine::get_or_init();
+            let cfg = models::AppConfig::load_from_disk().ok();
+            if let Some(ref c) = cfg {
+                let adaptive_probes = c.settings.get("adaptiveProbes").copied().unwrap_or(true);
+                te.set_adaptive_probes(adaptive_probes);
+                opt.set_auto_routing(c.auto_route);
+            }
+
             let te_clone = te.clone();
+            let opt_clone = opt.clone();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                te_clone.set_app_handle(handle).await;
+                let _loop_handle = initialize_telemetry_and_optimizer_from_config(
+                    te_clone,
+                    opt_clone,
+                    Some(handle),
+                    cfg,
+                )
+                .await;
             });
-            engine::TelemetryEngine::start_background_loop(te.clone());
             app.manage(te);
+
+            // Initialize Background ProcessWatcherEngine
+            let pw = engine::ProcessWatcherEngine::get_or_init();
+            let pw_clone = pw.clone();
+            let handle_pw = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                pw_clone.set_app_handle(handle_pw).await;
+            });
+            engine::ProcessWatcherEngine::start_background_loop(pw.clone());
+            app.manage(pw);
 
             // Initialize Background WatchdogEngine
             let watchdog = engine::WatchdogEngine::get_or_init();
@@ -103,6 +178,19 @@ pub fn run() {
             commands::firewall::set_gaming_lockdown,
             commands::firewall::emergency_unlock,
             commands::firewall::pulse_heartbeat,
+            commands::adapters::refresh_network_adapters,
+            commands::routes::set_auto_routing,
+            commands::firewall::get_lockdown_status,
+            commands::adapters::get_adapter_properties,
+            commands::adapters::set_adapter_property,
+            commands::adapters::reset_adapter_properties,
+            commands::diagnostics::run_diagnostics,
+            commands::games::scan_running_processes,
+            commands::games::load_app_config,
+            commands::games::save_app_config,
+            commands::games::list_saved_profiles,
+            commands::games::import_profile_json,
+            commands::games::delete_saved_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -189,14 +277,14 @@ mod tests {
         let json_data = r#"{
             "status": "active",
             "blocked_app_count_estimate": 12,
-            "expires_at_unix": 1793235600
+            "expires_at_unix": 1735689600
         }"#;
 
         let result: LockdownResult =
             serde_json::from_str(json_data).expect("Must parse lockdown JSON");
         assert_eq!(result.status, "active");
         assert_eq!(result.blocked_app_count_estimate, 12);
-        assert_eq!(result.expires_at_unix, 1793235600);
+        assert_eq!(result.expires_at_unix, 1735689600);
     }
 
     #[test]
@@ -219,7 +307,7 @@ mod tests {
     fn test_route_rankings_protocol_compliance() {
         let json_data = r#"{
             "recommended_adapter": "Wi-Fi",
-            "explanation": "Wi-Fi has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter, and 0.0% sample loss.",
+            "explanation": "Wi-Fi has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter, and 0.0% measured loss.",
             "rankings": [
                 {
                     "name": "Wi-Fi",
@@ -246,46 +334,74 @@ mod tests {
 
     #[tokio::test]
     async fn test_command_handlers_execution() {
+        let _state_guard = crate::test_global_state_lock().lock().await;
         let adapters = commands::adapters::get_network_adapters().await.unwrap();
-        assert!(adapters.len() >= 2);
-        assert_eq!(adapters[0].name, "Ethernet");
+        let refreshed = commands::adapters::refresh_network_adapters()
+            .await
+            .unwrap();
+        assert_eq!(adapters.len(), refreshed.len());
+        for ad in &adapters {
+            assert!(!ad.id.is_empty());
+            assert!(!ad.name.is_empty());
+        }
 
         let metrics = commands::telemetry::get_live_metrics().await.unwrap();
-        assert!(metrics.contains_key("Wi-Fi"));
-        assert!(metrics.contains_key("Ethernet"));
+        for key in metrics.keys() {
+            assert!(adapters.iter().any(|a| &a.name == key));
+        }
 
-        let opt = commands::routes::evaluate_optimal_route(Some("latency".into()), None, None)
-            .await
-            .unwrap();
-        assert_eq!(opt.recommended_adapter, "Wi-Fi");
-        assert_eq!(opt.rankings[0].score, 96);
+        let opt_res =
+            commands::routes::evaluate_optimal_route(Some("latency".into()), None, None).await;
+        if adapters.is_empty() {
+            assert!(opt_res.is_err());
+        } else {
+            let opt = opt_res.unwrap();
+            assert_eq!(opt.rankings.len(), adapters.len());
+            assert!(!opt.recommended_adapter.is_empty());
+        }
 
-        let opt_tp =
-            commands::routes::evaluate_optimal_route(Some("throughput".into()), None, None)
+        assert!(!commands::routes::set_auto_routing(false).await.unwrap());
+        assert!(commands::routes::set_auto_routing(true).await.unwrap());
+
+        let procs = commands::games::scan_running_processes().await.unwrap();
+        assert!(!procs.is_empty());
+
+        let lock_status = commands::firewall::get_lockdown_status().await.unwrap();
+        assert!(!lock_status.active);
+
+        #[cfg(target_os = "linux")]
+        if !hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+            if let Some(ad) = adapters.first() {
+                assert!(
+                    commands::routes::apply_preferred_route(ad.name.clone(), Some(true))
+                        .await
+                        .is_err(),
+                    "apply_preferred_route must fail without CAP_NET_ADMIN"
+                );
+                assert!(
+                    commands::adapters::set_adapter_property(
+                        ad.name.clone(),
+                        "mtu".to_string(),
+                        "1480".to_string(),
+                    )
+                    .await
+                    .is_err(),
+                    "set_adapter_property must fail without CAP_NET_ADMIN"
+                );
+            }
+            assert!(
+                commands::firewall::set_gaming_lockdown(
+                    Some(true),
+                    None,
+                    Some(vec!["cs2.exe".into()]),
+                    Some(15),
+                    None,
+                )
                 .await
-                .unwrap();
-        assert_eq!(opt_tp.recommended_adapter, "Ethernet");
-        assert_eq!(opt_tp.rankings[0].score, 100);
-
-        let apply = commands::routes::apply_preferred_route("Wi-Fi".into(), Some(true))
-            .await
-            .unwrap();
-        assert!(apply.success);
-        assert_eq!(apply.active_preferred, "Wi-Fi");
-        assert_eq!(apply.metric_assigned, 5);
-
-        let lock = commands::firewall::set_gaming_lockdown(
-            Some(true),
-            None,
-            Some(vec!["valorant.exe".into(), "Discord.exe".into()]),
-            Some(15),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(lock.status, "active");
-        assert_eq!(lock.blocked_app_count_estimate, 12);
-        assert_eq!(lock.watchdog_lease_seconds, 900);
+                .is_err(),
+                "set_gaming_lockdown must fail without CAP_NET_ADMIN"
+            );
+        }
 
         let pulse = commands::firewall::pulse_heartbeat().await.unwrap();
         assert!(pulse);
@@ -293,5 +409,195 @@ mod tests {
         let unlock = commands::firewall::emergency_unlock().await.unwrap();
         assert!(unlock.cleared);
         assert!(unlock.success);
+    }
+
+    struct ConfigDirEnvGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+        tmp_dir: std::path::PathBuf,
+    }
+
+    impl ConfigDirEnvGuard {
+        async fn new(tmp_dir: std::path::PathBuf) -> Self {
+            let lock = crate::test_global_state_lock().lock().await;
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let prev = std::env::var_os("NEXUS_NET_CONFIG_DIR");
+            std::env::set_var("NEXUS_NET_CONFIG_DIR", &tmp_dir);
+            Self {
+                _lock: lock,
+                prev,
+                tmp_dir,
+            }
+        }
+    }
+
+    impl Drop for ConfigDirEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("NEXUS_NET_CONFIG_DIR", v),
+                None => std::env::remove_var("NEXUS_NET_CONFIG_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_config_and_profile_commands_roundtrip() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nexus_net_lib_test_{}", std::process::id()));
+        let _env_guard = ConfigDirEnvGuard::new(tmp_dir).await;
+
+        let mut cfg = commands::games::load_app_config().await.unwrap();
+        cfg.optimizer_goal = "balanced".to_string();
+        cfg.custom_games.push("TestGame.exe".to_string());
+        commands::games::save_app_config(cfg.clone()).await.unwrap();
+
+        let loaded = commands::games::load_app_config().await.unwrap();
+        assert_eq!(loaded.optimizer_goal, "balanced");
+        assert!(loaded.custom_games.contains(&"TestGame.exe".to_string()));
+
+        let profile_json = r#"{
+            "name": "Lib Test Profile",
+            "version": "1.0.0",
+            "game": "Counter-Strike 2",
+            "target_executables": ["cs2", "cs2.exe"],
+            "recommended_objective": "latency",
+            "suggested_allowlist": ["Selected game", "Voice chat"],
+            "author": "Tester",
+            "verified": false
+        }"#;
+        let imported = commands::games::import_profile_json(profile_json.to_string())
+            .await
+            .unwrap();
+        assert_eq!(imported.name, "Lib Test Profile");
+
+        let listed = commands::games::list_saved_profiles().await.unwrap();
+        assert_eq!(listed.len(), 1);
+
+        commands::games::delete_saved_profile("Lib Test Profile".to_string())
+            .await
+            .unwrap();
+        let listed_after = commands::games::list_saved_profiles().await.unwrap();
+        assert!(listed_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_startup_config_ordering_refreshes_adapters_before_preferred_network() {
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct StartupOrderNetworkManager {
+            enumerate_calls: AtomicUsize,
+            adapters: Vec<AdapterInfo>,
+        }
+
+        #[async_trait]
+        impl hal::NetworkManager for StartupOrderNetworkManager {
+            async fn enumerate_adapters(&self) -> Result<Vec<AdapterInfo>, String> {
+                self.enumerate_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.adapters.clone())
+            }
+
+            async fn set_interface_metric(
+                &self,
+                _adapter_name: &str,
+                _metric: u32,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn restore_default_metrics(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let _state_guard = crate::test_global_state_lock().lock().await;
+
+        let mgr = Arc::new(StartupOrderNetworkManager {
+            enumerate_calls: AtomicUsize::new(0),
+            adapters: vec![
+                AdapterInfo {
+                    id: "eth0".to_string(),
+                    name: "Ethernet".to_string(),
+                    display_name: "Ethernet".to_string(),
+                    ip_addresses: vec!["192.168.1.10".to_string()],
+                    gateway: Some("192.168.1.1".to_string()),
+                    is_up: true,
+                    is_wireless: false,
+                    link_speed_mbps: 1000,
+                    current_metric: 10,
+                    adapter_type: Some("Ethernet".to_string()),
+                    ip_address: Some("192.168.1.10".to_string()),
+                    is_active: Some(true),
+                    is_default: Some(true),
+                },
+                AdapterInfo {
+                    id: "wlan0".to_string(),
+                    name: "Wi-Fi".to_string(),
+                    display_name: "Wi-Fi".to_string(),
+                    ip_addresses: vec!["192.168.1.11".to_string()],
+                    gateway: Some("192.168.1.1".to_string()),
+                    is_up: true,
+                    is_wireless: true,
+                    link_speed_mbps: 500,
+                    current_metric: 35,
+                    adapter_type: Some("Wi-Fi".to_string()),
+                    ip_address: Some("192.168.1.11".to_string()),
+                    is_active: Some(true),
+                    is_default: Some(false),
+                },
+            ],
+        });
+
+        let te = Arc::new(engine::TelemetryEngine::with_network_manager(mgr.clone()));
+        let opt = engine::RouteOptimizerEngine::get_or_init();
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_route = false;
+        cfg.optimizer_goal = "balanced".to_string();
+        cfg.preferred_network = "wlan0".to_string();
+
+        let loop_handle = initialize_telemetry_and_optimizer_from_config(
+            te.clone(),
+            opt.clone(),
+            None,
+            Some(cfg),
+        )
+        .await;
+
+        assert!(mgr.enumerate_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(te.get_adapters().await.len(), 2);
+        assert_eq!(opt.get_active_adapter().await, "Wi-Fi");
+        assert_eq!(opt.get_goal().await, RouteGoal::Balanced);
+        assert!(!opt.is_auto_routing());
+
+        te.shutdown();
+        let _ = loop_handle.await;
+
+        // If preferred_network does not match any discovered adapter from a cold start,
+        // reconcile selects the default adapter cleanly instead of adopting "missing0".
+        opt.notify_manual_switch("", "Reset to cold-start empty adapter".to_string())
+            .await;
+        let te2 = Arc::new(engine::TelemetryEngine::with_network_manager(mgr.clone()));
+        let mut cfg2 = AppConfig::default();
+        cfg2.auto_route = true;
+        cfg2.optimizer_goal = "latency".to_string();
+        cfg2.preferred_network = "missing0".to_string();
+
+        let loop_handle2 = initialize_telemetry_and_optimizer_from_config(
+            te2.clone(),
+            opt.clone(),
+            None,
+            Some(cfg2),
+        )
+        .await;
+
+        assert_eq!(opt.get_active_adapter().await, "Ethernet");
+        assert_eq!(opt.get_goal().await, RouteGoal::Latency);
+        assert!(opt.is_auto_routing());
+
+        te2.shutdown();
+        let _ = loop_handle2.await;
     }
 }

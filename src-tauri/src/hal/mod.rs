@@ -1,29 +1,29 @@
-//! Platform Hardware Abstraction Layer (HAL) for Network Discovery & Route Management
+//! Platform Hardware Abstraction Layer (HAL)
 //!
-//! Exposes the trait-based `NetworkManager` interface, platform implementations for
-//! Linux and Windows, and in-memory `MockNetworkManager` for headless/test environments.
+//! Exposes trait-based OS abstractions for network discovery & route management
+//! (`NetworkManager`), transient firewall lockdown (`FirewallManager`), process
+//! observation (`ProcessWatcher`), and adapter property tuning (`AdapterTuner`).
 
 use async_trait::async_trait;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::models::AdapterInfo;
+use crate::models::{AdapterInfo, AdapterProperty, RunningProcess};
 
 pub mod linux;
-pub mod mock;
 pub mod windows;
 
-pub use mock::{MockFirewallManager, MockNetworkManager};
-
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxFirewallManager, LinuxNetworkManager};
+pub use linux::{
+    LinuxAdapterTuner, LinuxFirewallManager, LinuxNetworkManager, LinuxProcessWatcher,
+};
 
 #[cfg(target_os = "windows")]
-pub use windows::{WindowsFirewallManager, WindowsNetworkManager};
+pub use windows::{
+    WindowsAdapterTuner, WindowsFirewallManager, WindowsNetworkManager, WindowsProcessWatcher,
+};
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub use mock::{
-    MockFirewallManager as LinuxFirewallManager, MockFirewallManager as WindowsFirewallManager,
-};
+compile_error!("Unsupported target OS: Nexus Net HAL requires Linux or Windows.");
 
 /// Trait defining the platform network adapter discovery and routing metric interface.
 #[async_trait]
@@ -38,13 +38,11 @@ pub trait NetworkManager: Send + Sync {
     async fn restore_default_metrics(&self) -> Result<(), String>;
 }
 
-use std::sync::RwLock;
-
 /// Singleton container ensuring all callers share baseline metrics and route state.
 static GLOBAL_NETWORK_MANAGER: OnceLock<Arc<dyn NetworkManager>> = OnceLock::new();
 static NETWORK_MANAGER_OVERRIDE: RwLock<Option<Arc<dyn NetworkManager>>> = RwLock::new(None);
 
-/// Overrides the global NetworkManager with a mock or custom implementation (useful for tests).
+/// Overrides the global NetworkManager with a custom implementation.
 pub fn set_network_manager_override(mgr: Option<Arc<dyn NetworkManager>>) {
     if let Ok(mut guard) = NETWORK_MANAGER_OVERRIDE.write() {
         *guard = mgr;
@@ -99,10 +97,6 @@ pub fn create_network_manager() -> Arc<dyn NetworkManager> {
     {
         Arc::new(windows::WindowsNetworkManager::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        Arc::new(mock::MockNetworkManager::new())
-    }
 }
 
 /// Trait defining the platform firewall management interface for Gaming Lockdown.
@@ -148,7 +142,7 @@ pub trait FirewallManager: Send + Sync {
 static GLOBAL_FIREWALL_MANAGER: OnceLock<Arc<dyn FirewallManager>> = OnceLock::new();
 static FIREWALL_MANAGER_OVERRIDE: RwLock<Option<Arc<dyn FirewallManager>>> = RwLock::new(None);
 
-/// Overrides the global FirewallManager with a mock or custom implementation (useful for tests).
+/// Overrides the global FirewallManager with a custom implementation.
 pub fn set_firewall_manager_override(mgr: Option<Arc<dyn FirewallManager>>) {
     if let Ok(mut guard) = FIREWALL_MANAGER_OVERRIDE.write() {
         *guard = mgr;
@@ -177,8 +171,71 @@ pub fn create_firewall_manager() -> Arc<dyn FirewallManager> {
     {
         Arc::new(windows::WindowsFirewallManager::new())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+}
+
+/// Trait defining running process enumeration and game executable matching.
+#[async_trait]
+pub trait ProcessWatcher: Send + Sync {
+    /// Enumerates running OS processes.
+    async fn list_running_processes(&self) -> Result<Vec<RunningProcess>, String>;
+
+    /// Scans running processes matching any of the specified known executable names.
+    async fn scan_running_games(
+        &self,
+        known_executables: &[String],
+    ) -> Result<Vec<RunningProcess>, String>;
+}
+
+static GLOBAL_PROCESS_WATCHER: OnceLock<Arc<dyn ProcessWatcher>> = OnceLock::new();
+
+pub fn create_process_watcher() -> Arc<dyn ProcessWatcher> {
+    #[cfg(target_os = "linux")]
     {
-        Arc::new(mock::MockFirewallManager::new())
+        Arc::new(linux::LinuxProcessWatcher::new())
     }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(windows::WindowsProcessWatcher::new())
+    }
+}
+
+pub fn get_process_watcher() -> Arc<dyn ProcessWatcher> {
+    GLOBAL_PROCESS_WATCHER
+        .get_or_init(create_process_watcher)
+        .clone()
+}
+
+/// Trait defining OS adapter advanced property querying and tuning.
+#[async_trait]
+pub trait AdapterTuner: Send + Sync {
+    /// Lists supported OS properties and current values for the given adapter ID or friendly name.
+    async fn get_advanced_properties(
+        &self,
+        adapter_id: &str,
+    ) -> Result<Vec<AdapterProperty>, String>;
+
+    /// Updates a writable property on the given adapter.
+    async fn set_property(&self, adapter_id: &str, key: &str, value: &str) -> Result<(), String>;
+
+    /// Resets writable properties on the given adapter to OS defaults.
+    async fn reset_properties(&self, adapter_id: &str) -> Result<(), String>;
+}
+
+static GLOBAL_ADAPTER_TUNER: OnceLock<Arc<dyn AdapterTuner>> = OnceLock::new();
+
+pub fn create_adapter_tuner() -> Arc<dyn AdapterTuner> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(linux::LinuxAdapterTuner::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(windows::WindowsAdapterTuner::new())
+    }
+}
+
+pub fn get_adapter_tuner() -> Arc<dyn AdapterTuner> {
+    GLOBAL_ADAPTER_TUNER
+        .get_or_init(create_adapter_tuner)
+        .clone()
 }

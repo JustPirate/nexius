@@ -4,33 +4,17 @@
 
 import { esc } from '../state.js';
 
-export const adapterOptions = {
-  transmit: ['Highest', 'Medium', 'Lowest'],
-  powerSaving: ['Maximum Performance', 'Balanced', 'Maximum Power Saving'],
-  band: ['Auto', '2.4 GHz', '5 GHz', '6 GHz'],
-  roaming: ['Lowest', 'Medium-Low', 'Medium', 'Medium-High', 'Highest'],
-  channelWidth: ['Auto', '20 MHz', '40 MHz', '80 MHz', '160 MHz'],
-  wirelessMode: ['Auto', '802.11ax', '802.11ac', '802.11n']
-};
-
-export const adapterMeta = {
-  transmit: ['Transmit power', 'Set the adapter to its highest supported transmit-power level.', 'Driver dependent'],
-  powerSaving: ['Wi-Fi power saving', 'Controls power efficiency where exposed by the driver or OS power plan.', 'Performance'],
-  band: ['Preferred band', 'Prefer a band supported by the adapter and access point.', 'Connectivity'],
-  roaming: ['Roaming aggressiveness', 'Controls how readily the adapter searches for another access point.', 'Mobility'],
-  channelWidth: ['Channel width', 'Wider channels can improve throughput but may increase interference.', 'Advanced'],
-  wirelessMode: ['Wireless mode', 'Choose a supported wireless standard or let the driver decide.', 'Advanced']
-};
-
 export function render(state) {
-  const settings = Object.keys(adapterMeta);
+  const props = Array.isArray(state.adapterProperties) ? state.adapterProperties : [];
+  const hasPending = Object.keys(state.pendingAdapterSettings || {}).length > 0;
+  const writableCount = props.filter(p => p.writable).length;
 
   return `
     <div class="page-intro">
       <div>
         <div class="eyebrow">DEVICE CONTROL</div>
         <h1>Adapter Center</h1>
-        <p>Find adapter settings without hunting through system panels.</p>
+        <p>Inspect and tune OS-supported properties for ${esc(state.network || 'the active adapter')}.</p>
       </div>
       <div class="page-intro-actions">
         <button class="btn btn-secondary" data-action="scan-adapter">⌕ SCAN CAPABILITIES</button>
@@ -41,78 +25,88 @@ export function render(state) {
       <div class="status-icon">⌁</div>
       <div style="flex:1">
         <strong>Hardware Abstraction Layer active</strong>
-        <span>Low-level link configuration and driver optimization.</span>
+        <span>${state.network ? `Target adapter: ${esc(state.network)} (${props.length} properties discovered, ${writableCount} writable)` : 'Select a network adapter to inspect its OS properties.'}</span>
       </div>
-      <span class="pill good">READY</span>
+      <span class="pill ${props.length ? 'good' : ''}">${props.length ? 'SCANNED' : 'NOT SCANNED'}</span>
     </div>
 
     <div class="page-grid wide-left">
       <section class="page-panel">
         <div class="panel-header">
           <div>
-            <h2>Searchable adapter settings</h2>
-            <div class="panel-sub">Configure tuning parameters and stage changes</div>
+            <h2>Adapter capabilities &amp; properties</h2>
+            <div class="panel-sub">Live properties returned by the OS Hardware Abstraction Layer</div>
           </div>
         </div>
         <label class="page-search" style="margin:14px 0;width:100%;max-width:none">
           <span>⌕</span>
-          <input id="adapterSearch" type="search" placeholder="Search e.g. transmit power, roaming…">
+          <input id="adapterSearch" type="search" placeholder="Search discovered properties…">
         </label>
         <div class="page-grid-2" id="adapterSettingGrid">
-          ${settings.map(key => `
-            <div class="setting-item adapter-setting" data-setting-search="${(adapterMeta[key][0] + ' ' + adapterMeta[key][1] + ' ' + key).toLowerCase()}">
-              <div class="setting-item-top">
-                <div>
-                  <h3>${adapterMeta[key][0]}</h3>
-                  <p>${adapterMeta[key][1]}</p>
+          ${props.length ? props.map(prop => {
+            const currentVal = state.pendingAdapterSettings?.[prop.key] ?? prop.value;
+            const searchKey = `${prop.label} ${prop.description} ${prop.category} ${prop.key}`.toLowerCase();
+            const hasOptions = Array.isArray(prop.options) && prop.options.length > 0;
+            return `
+              <div class="setting-item adapter-setting" data-setting-search="${esc(searchKey)}">
+                <div class="setting-item-top">
+                  <div>
+                    <h3>${esc(prop.label)}</h3>
+                    <p>${esc(prop.description)}</p>
+                  </div>
+                  <span class="setting-badge">${prop.writable ? esc(prop.category || 'Writable') : 'Read-only'}</span>
                 </div>
-                <span class="setting-badge">${adapterMeta[key][2]}</span>
+                ${prop.writable && hasOptions ? `
+                  <select data-adapter-key="${esc(prop.key)}" aria-label="${esc(prop.label)}">
+                    ${prop.options.map(opt => `
+                      <option value="${esc(opt)}" ${currentVal === opt ? 'selected' : ''}>${esc(opt)}</option>
+                    `).join('')}
+                  </select>
+                ` : `
+                  <div class="metric-line" style="margin:4px 0 0">
+                    <span>Current value</span>
+                    <strong>${esc(currentVal || '—')}</strong>
+                  </div>
+                `}
               </div>
-              <select data-adapter-key="${key}" aria-label="${adapterMeta[key][0]}">
-                ${adapterOptions[key].map(v => `
-                  <option ${((state.pendingAdapterSettings[key] ?? state.adapterSettings[key]) === v) ? 'selected' : ''}>${v}</option>
-                `).join('')}
-              </select>
+            `;
+          }).join('') : `
+            <div class="empty-state" style="grid-column:1 / -1">
+              <strong>No adapter properties loaded</strong>
+              Click SCAN CAPABILITIES to query live driver and kernel settings for ${esc(state.network || 'the selected adapter')}.
             </div>
-          `).join('')}
+          `}
         </div>
         <div class="inline-actions" style="margin-top:15px">
-          <button class="btn btn-primary" data-action="apply-adapter">APPLY CHANGES</button>
-          <button class="btn btn-quiet" data-action="reset-adapter">RESTORE DEFAULTS</button>
+          <button class="btn btn-primary" data-action="apply-adapter" ${!hasPending ? 'disabled' : ''}>APPLY CHANGES</button>
+          <button class="btn btn-quiet" data-action="reset-adapter" ${!state.network ? 'disabled' : ''}>RESTORE DEFAULTS</button>
         </div>
-        <div class="page-footnote">Applies driver registry keys on Windows and sysfs/ethtool parameters on Linux.</div>
+        <div class="page-footnote">Applies OS-supported adapter properties via PowerShell NetAdapter on Windows or sysfs/iw on Linux.</div>
       </section>
 
       <section class="page-panel">
         <div class="panel-header">
           <div>
-            <h2>Quick recommendations</h2>
-            <div class="panel-sub">Suggestions based on connection type</div>
+            <h2>Tuning guidance</h2>
+            <div class="panel-sub">Platform-accurate capability behavior</div>
           </div>
         </div>
         <div class="device-row">
           <div class="device-icon">⌁</div>
           <div class="row-main">
-            <div class="row-title">Gaming on battery or AC?</div>
-            <div class="row-sub">Maximum performance prevents Wi-Fi power saving sleep states.</div>
+            <div class="row-title">Wi-Fi power management</div>
+            <div class="row-sub">Disabling Wi-Fi power saving avoids radio sleep latency spikes where supported by the driver.</div>
           </div>
         </div>
         <div class="device-row">
           <div class="device-icon">◉</div>
           <div class="row-main">
-            <div class="row-title">Preferred 5 GHz / 6 GHz</div>
-            <div class="row-sub">Reduces packet contention from Bluetooth and household devices.</div>
-          </div>
-        </div>
-        <div class="device-row">
-          <div class="device-icon">↻</div>
-          <div class="row-main">
-            <div class="row-title">Fast channel width</div>
-            <div class="row-sub">80 MHz / 160 MHz width delivers highest link rates on Wi-Fi 6E.</div>
+            <div class="row-title">Read-only hardware metrics</div>
+            <div class="row-sub">Driver-locked capabilities (link speed, regulatory domain, hardware MTU bounds) are shown read-only.</div>
           </div>
         </div>
         <div class="callout" style="margin-top:12px">
-          Changes are validated through the Hardware Abstraction Layer before being committed to operating system devices.
+          Every property change is validated and applied directly by the backend AdapterTuner; failures are reported without silent fallbacks.
         </div>
       </section>
     </div>

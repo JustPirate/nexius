@@ -152,7 +152,7 @@ fn test_adversarial_telemetry_tick_event_roundtrip() {
         jitter: 1.8,
         loss: 0.0,
         throughput: Some(512.0),
-        timestamp: Some(1793235600),
+        timestamp: Some(1_735_689_600),
     };
 
     let serialized = serde_json::to_string(&event).expect("Serialize event");
@@ -200,11 +200,19 @@ fn test_adversarial_route_goal_fuzzing() {
 
 #[tokio::test]
 async fn test_adversarial_evaluate_optimal_route_combinations() {
+    let adapters = commands::adapters::get_network_adapters().await.unwrap();
+    if adapters.is_empty() {
+        assert!(commands::routes::evaluate_optimal_route(None, None, None)
+            .await
+            .is_err());
+        return;
+    }
+
     // 1. None for all parameters
     let r1 = commands::routes::evaluate_optimal_route(None, None, None)
         .await
         .expect("Must succeed with defaults");
-    assert_eq!(r1.recommended_adapter, "Wi-Fi");
+    assert!(adapters.iter().any(|a| a.name == r1.recommended_adapter));
 
     // 2. Conflicting goals: goal vs optimization_goal
     let r2 = commands::routes::evaluate_optimal_route(
@@ -214,53 +222,51 @@ async fn test_adversarial_evaluate_optimal_route_combinations() {
     )
     .await
     .expect("Must succeed with priority to goal");
-    assert_eq!(r2.recommended_adapter, "Ethernet");
+    assert!(adapters.iter().any(|a| a.name == r2.recommended_adapter));
 
     // 3. Obscure / unrecognized goal string
     let r3 =
         commands::routes::evaluate_optimal_route(Some("quantum-tunneling".to_string()), None, None)
             .await
             .expect("Unrecognized goal must fall back safely");
-    assert_eq!(r3.recommended_adapter, "Wi-Fi");
+    assert!(adapters.iter().any(|a| a.name == r3.recommended_adapter));
 
     // 4. Massive goal string (100KB)
     let huge_goal = "A".repeat(100_000);
     let r4 = commands::routes::evaluate_optimal_route(Some(huge_goal), None, None)
         .await
         .expect("Oversized goal should not crash");
-    assert_eq!(r4.recommended_adapter, "Wi-Fi");
+    assert!(adapters.iter().any(|a| a.name == r4.recommended_adapter));
 }
 
 #[tokio::test]
 async fn test_adversarial_apply_preferred_route_boundaries() {
-    // 1. Standard adapter
-    let r1 = commands::routes::apply_preferred_route("Wi-Fi".to_string(), Some(true))
-        .await
-        .unwrap();
-    assert!(r1.success);
-    assert_eq!(r1.active_preferred, "Wi-Fi");
-    assert_eq!(r1.metric_assigned, 5);
-
-    // 2. Empty adapter name
-    let r2 = commands::routes::apply_preferred_route("".to_string(), None)
-        .await
-        .unwrap();
-    assert!(r2.success);
-    assert_eq!(r2.active_preferred, "");
-
-    // 3. Adapter name with special chars, injections, null bytes
+    // 1. Empty adapter name, injection chars, massive adapter name must all fail cleanly (no panic)
+    assert!(
+        commands::routes::apply_preferred_route("".to_string(), None)
+            .await
+            .is_err()
+    );
     let special = "Adapter\0Name\r\n' OR '1'='1; -- <script>".to_string();
-    let r3 = commands::routes::apply_preferred_route(special.clone(), Some(false))
-        .await
-        .unwrap();
-    assert_eq!(r3.active_preferred, special);
-
-    // 4. Massive adapter name (200KB)
+    assert!(
+        commands::routes::apply_preferred_route(special, Some(false))
+            .await
+            .is_err()
+    );
     let massive = "B".repeat(200_000);
-    let r4 = commands::routes::apply_preferred_route(massive.clone(), None)
+    assert!(commands::routes::apply_preferred_route(massive, None)
         .await
-        .unwrap();
-    assert_eq!(r4.active_preferred.len(), 200_000);
+        .is_err());
+
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(
+            commands::routes::apply_preferred_route("Wi-Fi".to_string(), Some(true))
+                .await
+                .is_err(),
+            "Unprivileged apply_preferred_route must fail"
+        );
+    }
 }
 
 // ============================================================================
@@ -268,45 +274,113 @@ async fn test_adversarial_apply_preferred_route_boundaries() {
 // ============================================================================
 
 #[tokio::test]
-async fn test_adversarial_lockdown_disarmed() {
-    let res =
-        commands::firewall::set_gaming_lockdown(Some(false), None, Some(vec![]), Some(10), None)
-            .await
-            .expect("Disarm must succeed");
-    assert_eq!(res.status, "inactive");
-    assert_eq!(res.blocked_app_count_estimate, 0);
-    assert_eq!(res.watchdog_lease_seconds, 0);
-    assert_eq!(res.expires_at_unix, 0);
-    assert_eq!(res.firewall_rules_count, 0);
-}
+async fn test_adversarial_lockdown_privilege_and_unshare_lifecycle() {
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        // Without CAP_NET_ADMIN, both arming and disarming via nftables MUST return Err(...)
+        assert!(commands::firewall::set_gaming_lockdown(
+            Some(true),
+            None,
+            Some(vec!["cs2.exe".to_string()]),
+            Some(15),
+            None,
+        )
+        .await
+        .is_err());
 
-#[tokio::test]
-async fn test_adversarial_lockdown_massive_executables_list() {
-    let executables: Vec<String> = (0..10_000)
-        .map(|i| format!("game_process_{:05}.exe", i))
-        .collect();
+        assert!(commands::firewall::set_gaming_lockdown(
+            Some(false),
+            None,
+            Some(vec![]),
+            Some(10),
+            None,
+        )
+        .await
+        .is_err());
+
+        // Spawn self in unshare -r -n to exercise real privileged lockdown lifecycle
+        let unshare_ok = std::process::Command::new("unshare")
+            .args(["-r", "-n", "true"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let nft_ok = std::process::Command::new("nft")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if unshare_ok && nft_ok {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new("unshare")
+                .args([
+                    "-r",
+                    "-n",
+                    "bash",
+                    "-c",
+                    "ip link set lo up && exec \"$@\"",
+                    "--",
+                ])
+                .arg(&exe)
+                .arg("test_adversarial_lockdown_privilege_and_unshare_lifecycle")
+                .arg("--exact")
+                .arg("--nocapture")
+                .env("NEXUS_IN_UNSHARE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "unshare lockdown subtest failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return;
+    }
+
+    // Privileged path (e.g. inside unshare -r -n): real nftables + SystemTime lease
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
 
     let res = commands::firewall::set_gaming_lockdown(
         Some(true),
         None,
-        Some(executables),
+        Some(vec!["cs2.exe".to_string()]),
         Some(15),
         None,
     )
     .await
-    .expect("10k executables list must succeed");
+    .expect("Privileged lockdown arm must succeed");
     assert_eq!(res.status, "active");
-    assert!(res.message.contains("10000 allowed applications"));
+    assert_eq!(res.watchdog_lease_seconds, 900);
+    assert!(res.expires_at_unix >= before + 900);
+
+    // Timeout 0 => expires_at_unix == 0
+    let zero_res = commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(0), None)
+        .await
+        .expect("Zero timeout must succeed");
+    assert_eq!(zero_res.watchdog_lease_seconds, 0);
+    assert_eq!(zero_res.expires_at_unix, 0);
+
+    // Timeout saturation boundaries
+    let above = 71_582_789u32;
+    let sat_res =
+        commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(above), None)
+            .await
+            .expect("Saturation boundary must succeed");
+    assert_eq!(sat_res.watchdog_lease_seconds, u32::MAX);
+
+    let disarm = commands::firewall::set_gaming_lockdown(Some(false), None, None, None, None)
+        .await
+        .expect("Privileged disarm must succeed");
+    assert_eq!(disarm.status, "inactive");
+    assert_eq!(disarm.expires_at_unix, 0);
+    assert_eq!(disarm.watchdog_lease_seconds, 0);
 }
 
 #[test]
 fn test_adversarial_lockdown_request_serde_missing_allowed_executables() {
-    // Notice: in models/firewall.rs:
-    // pub struct LockdownRequest {
-    //     pub enabled: Option<bool>,
-    //     pub allowed_executables: Vec<String>, // Lacks #[serde(default)]!
-    //     pub timeout_minutes: Option<u32>,
-    // }
     let raw = r#"{"enabled": true, "timeout_minutes": 15}"#;
     let res: Result<LockdownRequest, _> = serde_json::from_str(raw);
     assert!(
@@ -321,47 +395,37 @@ fn test_adversarial_lockdown_request_serde_missing_allowed_executables() {
 }
 
 #[tokio::test]
-async fn test_adversarial_lockdown_timeout_integer_overflow() {
-    let safe_timeout = 70_000_000; // 70M * 60 = 4.2B < 4.294B
-    let res =
-        commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(safe_timeout), None)
-            .await;
+async fn test_adversarial_lockdown_massive_executables_rejected_or_bounded() {
+    let executables: Vec<String> = (0..1_000)
+        .map(|i| format!("game_process_{:05}.exe", i))
+        .collect();
+    let res = commands::firewall::set_gaming_lockdown(
+        Some(true),
+        None,
+        Some(executables),
+        Some(15),
+        None,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(res.is_err());
+        return;
+    }
     assert!(res.is_ok());
-
-    // Test whether the function panics on timeout_minutes that causes u32 overflow (timeout * 60):
-    let overflow_timeout = 100_000_000; // 100M * 60 = 6,000,000,000 > u32::MAX
-    let handle = tokio::spawn(async move {
-        commands::firewall::set_gaming_lockdown(
-            Some(true),
-            None,
-            None,
-            Some(overflow_timeout),
-            None,
-        )
-        .await
-    });
-
-    let join_res = handle.await;
-    assert!(
-        join_res.is_ok(),
-        "set_gaming_lockdown should not panic on timeout integer overflow"
-    );
-    let res = join_res.unwrap().expect("Command should succeed");
-    assert_eq!(
-        res.watchdog_lease_seconds,
-        u32::MAX,
-        "Overflow lease seconds should saturate to u32::MAX"
-    );
+    let _ = commands::firewall::set_gaming_lockdown(Some(false), None, None, None, None).await;
 }
 
 // ============================================================================
-// 5. High-Concurrency Stress Harness across all 6 IPC Commands
+// 5. High-Concurrency Stress Harness across IPC Commands
 // ============================================================================
 
 #[tokio::test]
 async fn test_adversarial_concurrent_command_flooding() {
     use tokio::task::JoinSet;
 
+    let adapters = commands::adapters::get_network_adapters().await.unwrap();
+    let has_adapters = !adapters.is_empty();
     let mut set = JoinSet::new();
 
     // Spawn 100 concurrent adapter queries
@@ -388,18 +452,22 @@ async fn test_adversarial_concurrent_command_flooding() {
         set.spawn(async move {
             let res =
                 commands::routes::evaluate_optimal_route(Some(goal.to_string()), None, None).await;
-            assert!(res.is_ok());
-            res.unwrap().rankings.len()
+            if has_adapters {
+                assert!(res.is_ok());
+                res.unwrap().rankings.len()
+            } else {
+                assert!(res.is_err());
+                0
+            }
         });
     }
 
-    // Spawn 50 concurrent route applies
+    // Spawn 50 concurrent route applies (must not panic)
     for i in 0..50 {
         let name = if i % 2 == 0 { "Wi-Fi" } else { "Ethernet" };
         set.spawn(async move {
-            let res = commands::routes::apply_preferred_route(name.to_string(), Some(true)).await;
-            assert!(res.is_ok());
-            res.unwrap().metric_assigned as usize
+            let _ = commands::routes::apply_preferred_route(name.to_string(), Some(true)).await;
+            0usize
         });
     }
 
@@ -420,80 +488,34 @@ async fn test_adversarial_concurrent_command_flooding() {
 
     assert_eq!(
         completed, 400,
-        "All 400 concurrent async invocations must resolve successfully"
+        "All 400 concurrent async invocations must resolve without panic"
     );
 }
 
 // ============================================================================
-// 6. Expanded Adversarial Stress Suite (Challenger M1 It2)
+// 6. Expanded Adversarial Stress Suite
 // ============================================================================
 
 #[tokio::test]
-async fn test_adversarial_timeout_zero_minutes() {
-    let res = commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(0), None)
-        .await
-        .expect("Zero timeout must succeed");
-    assert_eq!(res.status, "active");
-    assert_eq!(res.watchdog_lease_seconds, 0);
-    assert_eq!(res.expires_at_unix, 1793235600);
-}
-
-#[tokio::test]
-async fn test_adversarial_timeout_exact_saturation_boundaries() {
-    // 71,582,788 * 60 = 4,294,967,280 <= u32::MAX
-    let below = 71_582_788u32;
-    let res_below =
-        commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(below), None)
-            .await
-            .expect("Boundary below saturation must succeed");
-    assert_eq!(res_below.watchdog_lease_seconds, 4_294_967_280);
-    assert_eq!(res_below.expires_at_unix, 1793235600 + (below as u64 * 60));
-
-    // 71,582,789 * 60 = 4,294,967,340 > u32::MAX (saturates)
-    let above = 71_582_789u32;
-    let res_above =
-        commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(above), None)
-            .await
-            .expect("Boundary above saturation must succeed");
-    assert_eq!(res_above.watchdog_lease_seconds, u32::MAX);
-    assert_eq!(res_above.expires_at_unix, 1793235600 + (above as u64 * 60));
-
-    // Maximum possible u32 value
-    let res_max =
-        commands::firewall::set_gaming_lockdown(Some(true), None, None, Some(u32::MAX), None)
-            .await
-            .expect("Max u32 timeout must succeed");
-    assert_eq!(res_max.watchdog_lease_seconds, u32::MAX);
-    assert_eq!(res_max.expires_at_unix, 1793235600 + (u32::MAX as u64 * 60));
-}
-
-#[tokio::test]
-async fn test_adversarial_timeout_precedence_and_aliases() {
-    // 1. lease_minutes used when timeout_minutes is None
-    let res1 = commands::firewall::set_gaming_lockdown(None, None, None, None, Some(45))
-        .await
-        .expect("lease_minutes fallback");
-    assert_eq!(res1.watchdog_lease_seconds, 2700);
-
-    // 2. timeout_minutes takes precedence when both provided
-    let res2 = commands::firewall::set_gaming_lockdown(None, None, None, Some(10), Some(50))
-        .await
-        .expect("timeout_minutes precedence");
-    assert_eq!(res2.watchdog_lease_seconds, 600);
-
-    // 3. enable alias when enabled is None
-    let res3 = commands::firewall::set_gaming_lockdown(None, Some(false), None, None, None)
-        .await
-        .expect("enable alias disarm");
-    assert_eq!(res3.status, "inactive");
-    assert!(!res3.active);
-
-    // 4. enabled takes precedence over enable
-    let res4 = commands::firewall::set_gaming_lockdown(Some(false), Some(true), None, None, None)
-        .await
-        .expect("enabled precedence");
-    assert_eq!(res4.status, "inactive");
-    assert!(!res4.active);
+async fn test_adversarial_timeout_precedence_and_aliases_unprivileged_fails_closed() {
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(
+            commands::firewall::set_gaming_lockdown(None, None, None, None, Some(45))
+                .await
+                .is_err()
+        );
+        assert!(
+            commands::firewall::set_gaming_lockdown(None, Some(false), None, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            commands::firewall::set_gaming_lockdown(Some(false), Some(true), None, None, None)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]

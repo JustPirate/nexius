@@ -5,10 +5,7 @@ use std::collections::HashMap;
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_live_metrics() -> Result<HashMap<String, TelemetryMetric>, String> {
     if let Some(engine) = TelemetryEngine::global() {
-        let metrics = engine.get_live_metrics().await;
-        if !metrics.is_empty() {
-            return Ok(metrics);
-        }
+        return Ok(engine.get_live_metrics().await);
     }
-    Ok(TelemetryMetric::mock_metrics())
+    Ok(HashMap::new())
 }

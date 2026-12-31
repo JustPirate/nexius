@@ -60,7 +60,15 @@ export function generateSparklinePath(values, width = 240, height = 34) {
  * @param {number} [height=100]
  */
 export function updateLivePerformanceChart(svgElement, values, width = 420, height = 100) {
-  if (!svgElement || !values || values.length < 2) return;
+  if (!svgElement) return;
+  const lineEl = svgElement.querySelector('.chart-line');
+  const areaEl = svgElement.querySelector('.chart-area');
+
+  if (!values || values.length < 2) {
+    if (lineEl) lineEl.setAttribute('d', '');
+    if (areaEl) areaEl.setAttribute('d', '');
+    return;
+  }
 
   const sanitized = values.map(v => (Number.isFinite(v) ? v : 0));
   const min = Math.max(0, Math.min(...sanitized) - 2);
@@ -78,9 +86,6 @@ export function updateLivePerformanceChart(svgElement, values, width = 420, heig
 
   const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0]} ${p[1]}`).join(' ');
   const areaPath = `${linePath} L ${width} ${height} L 0 ${height} Z`;
-
-  const lineEl = svgElement.querySelector('.chart-line');
-  const areaEl = svgElement.querySelector('.chart-area');
 
   if (lineEl) lineEl.setAttribute('d', linePath);
   if (areaEl) areaEl.setAttribute('d', areaPath);

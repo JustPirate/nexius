@@ -480,18 +480,21 @@ fn test_candidate_evaluation_all_zero_catastrophic_scores() {
 }
 
 #[test]
-fn test_candidate_evaluation_missing_telemetry_metric_fallback() {
+fn test_candidate_evaluation_missing_telemetry_unmeasured_scores_zero() {
     let adapters = vec![
         make_test_adapter("Ethernet", true, 1000, 10),
         make_test_adapter("Wi-Fi", true, 512, 20),
     ];
-    // Empty metrics map: all adapters fall back to default telemetry without panic
+    // Empty metrics map: unmeasured adapters score 0 without fabricating telemetry
     let metrics = HashMap::new();
 
     let res = evaluate_candidate_routes(RouteGoal::Balanced, &adapters, &metrics, Some("Ethernet"));
     assert_eq!(res.current_adapter, "Ethernet");
-    assert!(res.confidence_score > 0);
+    assert_eq!(res.recommended_adapter, "Ethernet");
+    assert_eq!(res.confidence_score, 0);
+    assert!(!res.should_switch);
     assert_eq!(res.rankings.len(), 2);
+    assert!(res.explanation.contains("no measured telemetry"));
 }
 
 #[test]
@@ -500,10 +503,11 @@ fn test_candidate_evaluation_empty_adapters_list() {
     let metrics = HashMap::new();
 
     let res = evaluate_candidate_routes(RouteGoal::Latency, &adapters, &metrics, None);
-    assert_eq!(res.recommended_adapter, "Ethernet");
-    assert_eq!(res.current_adapter, "Ethernet");
+    assert_eq!(res.recommended_adapter, "");
+    assert_eq!(res.current_adapter, "");
     assert_eq!(res.confidence_score, 0);
     assert!(!res.should_switch);
+    assert!(res.rankings.is_empty());
 }
 
 // ============================================================================
@@ -795,12 +799,12 @@ fn test_ui_explanation_strings_contracts() {
     assert!(exp_lat.contains("Wi-Fi has the strongest latency-first score"));
     assert!(exp_lat.contains("9.2 ms RTT"));
     assert!(exp_lat.contains("1.1 ms jitter"));
-    assert!(exp_lat.contains("0.0% sample loss"));
+    assert!(exp_lat.contains("0.0% measured loss"));
 
     // Stability explanation format
     let exp_stab = generate_explanation("Ethernet", RouteGoal::Stability, 20.0, 0.5, 0.0, 1000);
     assert!(exp_stab.contains(
-        "Ethernet has the best sample stability score from jitter and packet-loss measurements."
+        "Ethernet has the best measured stability score from jitter and packet-loss measurements."
     ));
 
     // Balanced explanation format
@@ -810,11 +814,11 @@ fn test_ui_explanation_strings_contracts() {
     // Throughput >= 1000 Mbps format ("1 Gbps")
     let exp_tp_gigabit =
         generate_explanation("Ethernet", RouteGoal::Throughput, 10.0, 0.5, 0.0, 1000);
-    assert!(exp_tp_gigabit.contains("Ethernet has the highest sample throughput at 1 Gbps. This favors downloads and high-throughput tasks over minimum ping."));
+    assert!(exp_tp_gigabit.contains("Ethernet has the highest measured throughput at 1 Gbps. This favors downloads and high-throughput tasks over minimum ping."));
 
     // Throughput < 1000 Mbps format ("512 Mbps")
     let exp_tp_sub = generate_explanation("Wi-Fi", RouteGoal::Throughput, 15.0, 1.0, 0.0, 512);
-    assert!(exp_tp_sub.contains("Wi-Fi has the highest sample throughput at 512 Mbps. This favors downloads and high-throughput tasks over minimum ping."));
+    assert!(exp_tp_sub.contains("Wi-Fi has the highest measured throughput at 512 Mbps. This favors downloads and high-throughput tasks over minimum ping."));
 }
 
 #[test]
@@ -841,7 +845,7 @@ fn test_candidate_rationale_strings_contracts() {
 
     let r_tp =
         generate_candidate_rationale("Ethernet", RouteGoal::Throughput, 100, 15.0, 1.0, 0.0, 1000);
-    assert_eq!(r_tp, "Ethernet has 1000 Mbps sample throughput.");
+    assert_eq!(r_tp, "Ethernet has 1000 Mbps measured throughput.");
 }
 
 // ============================================================================
@@ -1169,7 +1173,10 @@ fn test_permutation_invariance_in_candidate_evaluation() {
 
 #[tokio::test]
 async fn test_ipc_evaluate_and_apply_route_commands() {
+    use nexus_net_lib::commands::adapters::get_network_adapters;
     use nexus_net_lib::commands::routes::{apply_preferred_route, evaluate_optimal_route};
+
+    let adapters = get_network_adapters().await.unwrap();
 
     // Test evaluate_optimal_route across all goals
     for goal in &[
@@ -1180,28 +1187,26 @@ async fn test_ipc_evaluate_and_apply_route_commands() {
         "lowest-latency",
         "maximum-throughput",
     ] {
-        let res = evaluate_optimal_route(Some(goal.to_string()), None, None)
-            .await
-            .expect("evaluate_optimal_route failed");
-        assert!(!res.recommended_adapter.is_empty());
-        assert!(res.confidence_score <= 100);
-        assert!(!res.explanation.is_empty());
-        assert!(!res.rankings.is_empty());
+        let res = evaluate_optimal_route(Some(goal.to_string()), None, None).await;
+        if adapters.is_empty() {
+            assert!(res.is_err());
+        } else {
+            let opt = res.expect("evaluate_optimal_route failed");
+            assert!(!opt.recommended_adapter.is_empty());
+            assert!(opt.confidence_score <= 100);
+            assert!(!opt.explanation.is_empty());
+            assert_eq!(opt.rankings.len(), adapters.len());
+        }
     }
 
-    // Test apply_preferred_route
-    let apply_res = apply_preferred_route("Ethernet".to_string(), Some(true))
-        .await
-        .expect("apply_preferred_route failed");
-    assert!(apply_res.success);
-    assert_eq!(apply_res.active_preferred, "Ethernet");
-    assert_eq!(apply_res.metric_assigned, 5);
-
-    // Test apply_preferred_route on Wi-Fi
-    let apply_wifi = apply_preferred_route("Wi-Fi".to_string(), None)
-        .await
-        .expect("apply_preferred_route on Wi-Fi failed");
-    assert!(apply_wifi.success);
-    assert_eq!(apply_wifi.active_preferred, "Wi-Fi");
-    assert_eq!(apply_wifi.metric_assigned, 5);
+    // Without CAP_NET_ADMIN, apply_preferred_route MUST fail explicitly
+    #[cfg(target_os = "linux")]
+    if !nexus_net_lib::hal::linux::LinuxNetworkManager::has_net_admin_capability() {
+        assert!(apply_preferred_route("Ethernet".to_string(), Some(true))
+            .await
+            .is_err());
+        assert!(apply_preferred_route("Wi-Fi".to_string(), None)
+            .await
+            .is_err());
+    }
 }

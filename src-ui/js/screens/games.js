@@ -15,25 +15,28 @@ export const defaultGames = [
 export function render(state) {
   const games = [
     ...defaultGames,
-    ...state.customGames.map(name => ({
+    ...(state.customGames || []).map(name => ({
       name,
       abbr: name.slice(0, 2).toUpperCase(),
       genre: 'Custom game',
       desc: 'Custom profile · review dependencies',
       profile: state.profile,
-      status: 'Added'
+      status: 'Added',
+      custom: true
     }))
   ];
+
+  const detected = Array.isArray(state.detectedProcesses) ? state.detectedProcesses : [];
 
   return `
     <div class="page-intro">
       <div>
         <div class="eyebrow">LIBRARY</div>
         <h1>Your games</h1>
-        <p>Game-aware profiles, network rules and session controls.</p>
+        <p>Game-aware profiles, live process detection, and session controls.</p>
       </div>
       <div class="page-intro-actions">
-        <button class="btn btn-primary" data-action="add-game">＋ ADD GAME</button>
+        <button class="btn btn-secondary" data-action="scan-processes">⌕ SCAN PROCESSES</button>
       </div>
     </div>
 
@@ -42,6 +45,10 @@ export function render(state) {
         <span>⌕</span>
         <input id="gameFilter" type="search" placeholder="Search your library…">
       </label>
+      <div class="inline-actions" style="flex:1;min-width:240px">
+        <input id="customGameInput" class="page-input" type="text" placeholder="Add game title or executable…" style="max-width:240px">
+        <button class="btn btn-primary" data-action="add-game">＋ ADD GAME</button>
+      </div>
       <span class="pill">${games.length} PROFILES</span>
       <label class="pill" style="gap:8px">
         Auto-detect games
@@ -63,6 +70,7 @@ export function render(state) {
           <div class="game-card-footer">
             <button class="btn btn-primary btn-sm" data-action="play-game" data-game="${esc(g.name)}">START SESSION</button>
             <button class="btn btn-secondary btn-sm" data-action="game-profile" data-game="${esc(g.name)}" data-profile="${esc(g.profile)}">PROFILE</button>
+            ${g.custom ? `<button class="btn btn-quiet btn-sm" data-action="remove-custom-game" data-game="${esc(g.name)}">REMOVE</button>` : ''}
           </div>
         </article>
       `).join('')}
@@ -72,27 +80,27 @@ export function render(state) {
       <section class="page-panel">
         <div class="panel-header">
           <div>
-            <h2>Recently detected</h2>
-            <div class="panel-sub">Apps that may be part of a game session</div>
+            <h2>Detected running processes</h2>
+            <div class="panel-sub">Live OS process scan for known games and helpers</div>
           </div>
+          <span class="pill">${detected.length} DETECTED</span>
         </div>
-        <div class="device-row">
-          <div class="device-icon">◈</div>
-          <div class="row-main">
-            <div class="row-title">Game launcher</div>
-            <div class="row-sub">Steam / Riot Client / Epic Games</div>
+        ${detected.length ? detected.map(proc => `
+          <div class="device-row">
+            <div class="device-icon">${proc.matched_game ? '◈' : '◉'}</div>
+            <div class="row-main">
+              <div class="row-title">${esc(proc.name)} <span class="small muted">(PID ${proc.pid})</span></div>
+              <div class="row-sub">${esc(proc.cmdline || proc.name)}</div>
+            </div>
+            <span class="pill ${proc.matched_game ? 'good' : ''}">${esc(proc.matched_game ? proc.matched_game.toUpperCase() : 'PROCESS')}</span>
           </div>
-          <span class="pill good">KNOWN</span>
-        </div>
-        <div class="device-row">
-          <div class="device-icon">◉</div>
-          <div class="row-main">
-            <div class="row-title">Anti-cheat / helper</div>
-            <div class="row-sub">Requires per-game verification</div>
+        `).join('') : `
+          <div class="empty-state" style="margin-top:12px">
+            <strong>No known game processes currently running</strong>
+            Click SCAN PROCESSES to inspect live OS processes via the backend ProcessWatcher.
           </div>
-          <span class="pill">REVIEW</span>
-        </div>
-        <div class="page-footnote">Detection engine verifies processes before applying isolation.</div>
+        `}
+        <div class="page-footnote">Detection engine inspects live OS process tables before suggesting or applying isolation.</div>
       </section>
 
       <section class="page-panel">
@@ -103,7 +111,7 @@ export function render(state) {
           </div>
         </div>
         <div class="metric-line"><span>Current profile</span><strong>${esc(state.profile)}</strong></div>
-        <div class="metric-line"><span>Preferred network</span><strong>${esc(state.network)}</strong></div>
+        <div class="metric-line"><span>Preferred network</span><strong>${esc(state.network || 'None selected')}</strong></div>
         <div class="metric-line"><span>Gaming Lockdown</span><strong>${state.lockdown ? 'On' : 'Off'}</strong></div>
         <button class="btn btn-secondary btn-sm" data-action="goto-page" data-page="Gaming Mode" style="margin-top:14px">OPEN GAMING MODE</button>
       </section>

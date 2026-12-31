@@ -84,7 +84,7 @@ Enables or disables strict application firewall isolation.
   {
     "status": "active",
     "blocked_app_count_estimate": 12,
-    "expires_at_unix": 1793235600
+    "expires_at_unix": 1735690500
   }
   ```
 
@@ -100,7 +100,7 @@ Runs candidate route ranking against a specified objective function.
   ```json
   {
     "recommended_adapter": "Wi-Fi",
-    "explanation": "Wi-Fi has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter, and 0.0% sample loss.",
+    "explanation": "Wi-Fi has the strongest latency-first score: 9.2 ms RTT, 1.1 ms jitter, and 0.0% measured loss.",
     "rankings": [
       {
         "name": "Wi-Fi",
@@ -149,6 +149,76 @@ Trips the safety release, immediately purging all firewall lockdown rules and re
   }
   ```
 
+#### 7. `pulse_heartbeat`
+Refreshes the fail-safe watchdog heartbeat lease (invoked every 5 seconds while Gaming Lockdown is active).
+* **Request:** None
+* **Response:** `true` (`bool`)
+
+#### 8. `refresh_network_adapters`
+Forces fresh hardware enumeration from the platform `NetworkManager` and updates `TelemetryEngine` and `RouteOptimizerEngine` caches.
+* **Request:** None
+* **Response:** `Vec<AdapterInfo>`
+
+#### 9. `set_auto_routing`
+Enables or disables the background anti-flapping auto-routing daemon.
+* **Request:** `{ "enabled": true }`
+* **Response:** `bool` (current auto-routing state)
+
+#### 10. `get_lockdown_status`
+Queries current Gaming Lockdown firewall status, blocked interfaces, active lease metadata, and live non-allowlisted running process count.
+* **Request:** None
+* **Response:** `LockdownResult`
+
+#### 11. `get_adapter_properties`
+Queries OS-supported tuning properties (`mtu`, `txqueuelen`, `operstate`, `power_save` on Linux; `NetAdapter` advanced properties on Windows) via `AdapterTuner`.
+* **Request:** `{ "adapter_name": "Wi-Fi" }`
+* **Response:** `Vec<AdapterProperty>`
+
+#### 12. `set_adapter_property`
+Applies a validated OS adapter property update via `AdapterTuner`.
+* **Request:** `{ "adapter_name": "Wi-Fi", "key": "power_save", "value": "off" }`
+* **Response:** `()`
+
+#### 13. `reset_adapter_properties`
+Resets writable OS adapter properties to defaults and returns the refreshed property list.
+* **Request:** `{ "adapter_name": "Wi-Fi" }`
+* **Response:** `Vec<AdapterProperty>`
+
+#### 14. `run_diagnostics`
+Executes the 4-stage network diagnostic pipeline (link/gateway, UDP DNS probe, hop/bufferbloat path check, throughput capacity) and returns a `DiagnosticReport`.
+* **Request:** `{ "adapter_name": "Wi-Fi" }` (`adapter_name` optional)
+* **Response:** `DiagnosticReport`
+
+#### 15. `scan_running_processes`
+Enumerates live running OS processes via `ProcessWatcherEngine` and annotates matched known game executables.
+* **Request:** None
+* **Response:** `Vec<RunningProcess>`
+
+#### 16. `load_app_config`
+Loads persisted `AppConfig` from `<config_dir>/config.json` (returning defaults if not yet saved).
+* **Request:** None
+* **Response:** `AppConfig`
+
+#### 17. `save_app_config`
+Persists `AppConfig` to `<config_dir>/config.json`.
+* **Request:** `{ "config": AppConfig }`
+* **Response:** `()`
+
+#### 18. `list_saved_profiles`
+Lists all saved JSON game optimization profiles from `<config_dir>/profiles/*.json`.
+* **Request:** None
+* **Response:** `Vec<SavedProfile>`
+
+#### 19. `import_profile_json`
+Validates and imports a `SavedProfile` JSON payload into `<config_dir>/profiles/`.
+* **Request:** `{ "json_content": "{...}" }`
+* **Response:** `SavedProfile`
+
+#### 20. `delete_saved_profile`
+Deletes a saved profile by name from `<config_dir>/profiles/`.
+* **Request:** `{ "name": "VALORANT Low-Latency" }`
+* **Response:** `()`
+
 ---
 
 ### 1.2. Asynchronous Push Events (Backend $\to$ UI)
@@ -156,7 +226,7 @@ Trips the safety release, immediately purging all firewall lockdown rules and re
 The frontend registers listeners for real-time reactive updates:
 
 ```javascript
-import { listen } from '@tauri-apps/api/event';
+import { listen } from './ipc.js';
 
 // 1. Live stream of probe telemetry
 await listen('telemetry://tick', (event) => {
@@ -172,8 +242,13 @@ await listen('route://auto-switched', (event) => {
 
 // 3. Process detection notification
 await listen('game://detected', (event) => {
-  const { game_title, profile } = event.payload;
-  promptStartSession(game_title, profile);
+  const { game_title, profile_applied } = event.payload;
+  promptStartSession(game_title, profile_applied);
+});
+
+// 4. Fail-safe watchdog emergency trip notification
+await listen('watchdog://tripped', () => {
+  syncLockdownOff();
 });
 ```
 

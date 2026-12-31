@@ -31,7 +31,20 @@ export const profileDetails = {
   }
 };
 
+export function normalizeProfile(profile) {
+  if (typeof profile === 'string') {
+    const trimmed = profile.trim();
+    const match = Object.keys(profileDetails).find(
+      name => name.toLowerCase() === trimmed.toLowerCase()
+    );
+    if (match) return match;
+  }
+  return 'Competitive';
+}
+
 export function render(state) {
+  const activeProfile = normalizeProfile(state.profile);
+
   return `
     <div class="page-intro">
       <div>
@@ -46,17 +59,17 @@ export function render(state) {
 
     <div class="page-grid four">
       ${Object.entries(profileDetails).map(([name, p]) => `
-        <article class="profile-card ${state.profile === name ? 'selected' : ''}">
+        <article class="profile-card ${activeProfile === name ? 'selected' : ''}">
           <div class="device-icon" style="font-size:20px">${p.icon}</div>
           <div class="game-title-row">
             <h3>${esc(name)}</h3>
-            ${state.profile === name ? '<span class="pill red">ACTIVE</span>' : ''}
+            ${activeProfile === name ? '<span class="pill red">ACTIVE</span>' : ''}
           </div>
           <p>${esc(p.desc)}</p>
           <div class="metric-line"><span>Routing</span><strong>${esc(p.rules)}</strong></div>
           <div class="metric-line"><span>Lockdown</span><strong>${esc(p.lock)}</strong></div>
-          <button class="btn ${state.profile === name ? 'btn-secondary' : 'btn-primary'} btn-sm" data-action="apply-profile" data-profile="${esc(name)}">
-            ${state.profile === name ? 'CURRENT PROFILE' : 'APPLY PROFILE'}
+          <button class="btn ${activeProfile === name ? 'btn-secondary' : 'btn-primary'} btn-sm" data-action="apply-profile" data-profile="${esc(name)}">
+            ${activeProfile === name ? 'CURRENT PROFILE' : 'APPLY PROFILE'}
           </button>
         </article>
       `).join('')}
@@ -70,8 +83,8 @@ export function render(state) {
             <div class="panel-sub">Active profile settings summary</div>
           </div>
         </div>
-        <div class="metric-line"><span>Selected profile</span><strong>${esc(state.profile)}</strong></div>
-        <div class="metric-line"><span>Preferred network</span><strong>${esc(state.network)}</strong></div>
+        <div class="metric-line"><span>Selected profile</span><strong>${esc(activeProfile)}</strong></div>
+        <div class="metric-line"><span>Preferred network</span><strong>${esc(state.network || 'None selected')}</strong></div>
         <div class="metric-line"><span>Auto route</span><strong>${state.auto ? 'Enabled' : 'Disabled'}</strong></div>
       </section>
 
@@ -79,7 +92,7 @@ export function render(state) {
         <div class="panel-header">
           <div>
             <h2>Custom profile</h2>
-            <div class="panel-sub">Use current settings as a starting point</div>
+            <div class="panel-sub">Persist current settings as a named JSON profile</div>
           </div>
         </div>
         <div class="field">

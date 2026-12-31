@@ -197,8 +197,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 }
 
 .content { max-width: 1550px; margin: 0 auto; padding: 24px 28px 32px; }
-.demo-note { display: flex; align-items: center; gap: 8px; color: #b6a2a4; font-size: 11px; margin: 0 0 13px; }
-.demo-note strong { color: #ff777c; font-weight: 700; letter-spacing: .3px; }
+.status-banner-inline { display: flex; align-items: center; gap: 8px; color: #b6a2a4; font-size: 11px; margin: 0 0 13px; }
+.status-banner-inline strong { color: #ff777c; font-weight: 700; letter-spacing: .3px; }
 .hero {
   position: relative;
   isolation: isolate;
@@ -506,7 +506,7 @@ dialog::backdrop { background: #000a; backdrop-filter: blur(5px); }
 .timeline-item time { display: block; font-size: 10px; color: #8f96a0; margin-top: 4px; }
 .info-label { font-size: 9px; color: #9ca2ac; letter-spacing: 1.2px; text-transform: uppercase; }
 .page-footnote { font-size: 10px; color: #8d939d; margin-top: 12px; line-height: 1.5; }
-.page-content .demo-note { margin-bottom: 17px; }
+.page-content .status-banner-inline { margin-bottom: 17px; }
 .inline-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .status-banner { display: flex; align-items: center; gap: 12px; padding: 15px; border: 1px solid #383238; border-radius: 12px; background: linear-gradient(100deg, #25191c, #191a1d); }
 .status-banner .status-icon { font-size: 23px; color: #ff6a70; }

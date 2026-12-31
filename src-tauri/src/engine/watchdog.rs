@@ -211,8 +211,8 @@ impl WatchdogEngine {
         let rules_flushed = match fw_mgr.emergency_flush().await {
             Ok(count) => count,
             Err(e) => {
-                log::warn!("Emergency flush rules warning: {}", e);
-                4
+                log::error!("Emergency flush rules error: {}", e);
+                0
             }
         };
 
@@ -269,6 +269,10 @@ pub fn emergency_cleanup_sync() {
         let _ = std::process::Command::new("nft")
             .args(["delete", "table", "inet", "nexus_lockdown"])
             .output();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::hal::windows::WindowsFirewallManager::close_active_wfp_handles_sync();
     }
 }
 

@@ -9,64 +9,41 @@ export const state = {
   session: false,
   lockdown: false,
   auto: true,
-  network: 'Wi-Fi',
+  network: '',
   optimizerGoal: 'latency', // 'latency' | 'balanced' | 'throughput' | 'stability'
   routeDecision: null,
   timeout: 15,
   profile: 'Competitive',
-  activityCount: 2,
+  activityCount: 0,
 
   // Network & Telemetry Buffers
   adapters: [],
-  networkData: {
-    'Wi-Fi': { latency: 9.2, jitter: 1.1, loss: 0 },
-    'Ethernet': { latency: 21.0, jitter: 2.4, loss: 0 },
-    'USB tethering': { latency: 28.0, jitter: 4.8, loss: 0 }
-  },
-  throughputMap: {
-    'Wi-Fi': 512,
-    'Ethernet': 1000,
-    'USB tethering': 312
-  },
+  networkData: {},
+  throughputMap: {},
+  perAdapterBuffers: {},
 
   // Firewall & Allowlist
   allowedApps: ['Selected game', 'Game launcher', 'Voice chat'],
-  appRoutes: {
-    'Game launcher': 'Wi-Fi',
-    'Voice chat': 'Auto',
-    'Browser': 'Wi-Fi',
-    'Download client': 'USB tethering'
-  },
+  blockedAppCount: 0,
 
   // Hardware Tuning
-  adapterSettings: {
-    transmit: 'Highest',
-    powerSaving: 'Maximum Performance',
-    band: '5 GHz',
-    roaming: 'Medium',
-    channelWidth: 'Auto',
-    wirelessMode: 'Auto'
-  },
+  adapterProperties: [],
   pendingAdapterSettings: {},
 
-  // User Settings
+  // User Settings (strictly backend-wired toggles)
   settings: {
     autoDetect: true,
-    localAI: true,
-    startup: false,
     adaptiveProbes: true,
-    anonymize: true,
     notifications: true
   },
 
   // Dynamic Lists & Audit Logs
   customGames: [],
-  communityInstalled: ['VALORANT Low-Latency'],
+  detectedProcesses: [],
+  savedProfiles: [],
+  selectedProfileDetails: null,
   lastDiag: null,
-  logs: [
-    { message: 'Network check completed — Wi-Fi is the current best route.', time: 'Just now', kind: 'red' },
-    { message: 'Gaming profile is ready. Waiting for a game selection.', time: 'Earlier', kind: '' }
-  ]
+  logs: []
 };
 
 const listeners = new Set();

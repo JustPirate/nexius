@@ -3,7 +3,92 @@
  */
 
 import { esc } from '../state.js';
-import { generateSparklinePath } from '../chart.js';
+import { generateSparklinePath, updateLivePerformanceChart } from '../chart.js';
+
+function formatLinkSpeed(mbps) {
+  if (!Number.isFinite(mbps) || mbps <= 0) return '—';
+  if (mbps >= 1000) {
+    const gbps = mbps / 1000;
+    return `${Number.isInteger(gbps) ? gbps : gbps.toFixed(1)} Gbps`;
+  }
+  return `${Math.round(mbps)} Mbps`;
+}
+
+function formatByteRate(bytesPerSec) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 Kbps';
+  const bps = bytesPerSec * 8;
+  if (bps >= 1_000_000_000) return `${(bps / 1_000_000_000).toFixed(2)} Gbps`;
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  return `${Math.round(bps / 1000)} Kbps`;
+}
+
+function adapterIconSvg(adapter) {
+  if (adapter.is_wireless) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 8.5a16 16 0 0 1 20 0M5.5 12a10.5 10.5 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0M12 19h.01"/></svg>';
+  }
+  if (adapter.adapter_type === 'Cellular') {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 5h4m-3 14h2"/></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8v6H8zM9 17h1m4 0h1"/></svg>';
+}
+
+function renderNetworkCards(state) {
+  const grid = document.getElementById('networkGrid');
+  if (!grid) return;
+
+  const adapters = Array.isArray(state.adapters) ? state.adapters : [];
+  if (adapters.length === 0) {
+    grid.innerHTML = `
+      <div class="empty-state" style="grid-column:1 / -1">
+        <strong>No physical network adapters detected</strong>
+        Verify that a wired or wireless network interface is connected and enabled.
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = adapters.map(adapter => {
+    const net = adapter.name;
+    const isSelected = net === state.network;
+    const d = state.networkData?.[net];
+    const hasMetrics = Boolean(d && Number.isFinite(d.latency));
+    const buf = state.perAdapterBuffers?.[net];
+    const sparkVals = buf && typeof buf.getValues === 'function' ? buf.getValues() : [];
+
+    const pillClass = isSelected ? 'pill red' : (adapter.is_up ? 'pill good' : 'pill');
+    const pillText = isSelected ? 'PREFERRED' : (adapter.is_up ? 'AVAILABLE' : 'DOWN');
+
+    const latHtml = hasMetrics ? `${d.latency} <small style="font-size:11px">ms</small>` : '—';
+    const jitHtml = hasMetrics ? `${d.jitter} <small style="font-size:11px">ms</small>` : '—';
+    const lossHtml = hasMetrics ? `${d.loss}<small style="font-size:11px">%</small>` : '—';
+
+    const linkStr = formatLinkSpeed(adapter.link_speed_mbps);
+    const rxStr = d && Number.isFinite(d.bytes_rx_sec) ? formatByteRate(d.bytes_rx_sec) : '—';
+    const txStr = d && Number.isFinite(d.bytes_tx_sec) ? formatByteRate(d.bytes_tx_sec) : '—';
+
+    return `
+      <button class="network-card ${isSelected ? 'selected' : ''}" data-network="${esc(net)}" data-action="dashboard-select-network" aria-pressed="${isSelected}">
+        <div class="network-top">
+          <div class="network-icon">${adapterIconSvg(adapter)}</div>
+          <div style="min-width:0;flex:1">
+            <div class="network-label">${esc(net)}</div>
+            <div class="network-state">${esc(adapter.display_name || adapter.id)}</div>
+          </div>
+          <span class="${pillClass}">${pillText}</span>
+        </div>
+        <div class="metrics">
+          <div class="metric"><div class="value ${isSelected ? 'red' : ''}">${latHtml}</div><div class="name">Latency</div></div>
+          <div class="metric"><div class="value">${jitHtml}</div><div class="name">Jitter</div></div>
+          <div class="metric"><div class="value">${lossHtml}</div><div class="name">Loss</div></div>
+        </div>
+        <svg class="spark" viewBox="0 0 240 34" preserveAspectRatio="none">
+          <path d="${generateSparklinePath(sparkVals)}"/>
+        </svg>
+        <div class="network-foot"><span>Link <b>${linkStr}</b></span><span>↓ <b>${rxStr}</b> · ↑ <b>${txStr}</b></span></div>
+      </button>
+    `;
+  }).join('');
+}
 
 export function updateDashboard(state) {
   // Update Hero & Session Controls
@@ -36,7 +121,7 @@ export function updateDashboard(state) {
       : 'Block unapproved app traffic during play.';
   }
   if (lockSwitch) {
-    lockSwitch.checked = state.lockdown;
+    lockSwitch.checked = Boolean(state.lockdown);
     lockSwitch.disabled = !state.session;
   }
   if (engineStatus) {
@@ -45,12 +130,17 @@ export function updateDashboard(state) {
       : (state.session ? 'Gaming session active' : 'Engine ready');
   }
 
-  // Update allow/block counts
+  // Update allow/block counts on panel and #lockModal from real backend state
+  const allowedCount = Array.isArray(state.allowedApps) ? state.allowedApps.length : 0;
+  const blockedCount = Number.isFinite(state.blockedAppCount) ? state.blockedAppCount : 0;
   const allowedCountEl = document.getElementById('allowedCount');
   const blockedCountEl = document.getElementById('blockedCount');
-  const count = state.allowedApps.length;
-  if (allowedCountEl) allowedCountEl.textContent = String(count);
-  if (blockedCountEl) blockedCountEl.textContent = String(Math.max(0, 15 - count));
+  const modalAllowedEl = document.getElementById('modalAllowed');
+  const modalBlockedEl = document.getElementById('modalBlocked');
+  if (allowedCountEl) allowedCountEl.textContent = String(allowedCount);
+  if (blockedCountEl) blockedCountEl.textContent = String(blockedCount);
+  if (modalAllowedEl) modalAllowedEl.textContent = String(allowedCount);
+  if (modalBlockedEl) modalBlockedEl.textContent = String(blockedCount);
 
   // Update Auto Route pill
   const autoRouteState = document.getElementById('autoRouteState');
@@ -63,46 +153,34 @@ export function updateDashboard(state) {
     autoRouteBtn.setAttribute('aria-pressed', String(state.auto));
   }
 
-  // Update network cards
-  document.querySelectorAll('.network-card').forEach(card => {
-    const net = card.dataset.network;
-    const isSelected = net === state.network;
-    card.classList.toggle('selected', isSelected);
-    card.setAttribute('aria-pressed', String(isSelected));
+  // Render dynamic network cards from state.adapters
+  renderNetworkCards(state);
 
-    const badge = card.querySelector('.network-top .pill');
-    if (badge) {
-      if (isSelected) {
-        badge.className = 'pill red';
-        badge.textContent = 'PREFERRED';
-      } else {
-        badge.className = 'pill good';
-        badge.textContent = 'AVAILABLE';
-      }
-    }
-
-    const d = state.networkData[net];
-    if (d) {
-      const latVal = card.querySelector('.metric:nth-child(1) .value');
-      const jitVal = card.querySelector('.metric:nth-child(2) .value');
-      const lossVal = card.querySelector('.metric:nth-child(3) .value');
-      if (latVal) latVal.innerHTML = `${d.latency} <small style="font-size:11px">ms</small>`;
-      if (jitVal) jitVal.innerHTML = `${d.jitter} <small style="font-size:11px">ms</small>`;
-      if (lossVal) lossVal.innerHTML = `${d.loss}<small style="font-size:11px">%</small>`;
-    }
-  });
-
-  // Update big stat panel
-  const activeData = state.networkData[state.network] || { latency: 9.2, jitter: 1.1, loss: 0 };
+  // Update big stat panel and main chart strictly from live metrics
+  const activeData = state.network ? state.networkData?.[state.network] : null;
+  const hasActiveMetrics = Boolean(activeData && Number.isFinite(activeData.latency));
   const chartLabel = document.getElementById('chartNetworkLabel');
   const bigLatency = document.getElementById('bigLatency');
   const bigJitter = document.getElementById('bigJitter');
   const bigLoss = document.getElementById('bigLoss');
 
-  if (chartLabel) chartLabel.textContent = state.network;
-  if (bigLatency) bigLatency.innerHTML = `${activeData.latency} <em>ms</em>`;
-  if (bigJitter) bigJitter.innerHTML = `${activeData.jitter} <em>ms</em>`;
-  if (bigLoss) bigLoss.innerHTML = `${activeData.loss}<em>%</em>`;
+  if (chartLabel) chartLabel.textContent = state.network || '—';
+  if (bigLatency) {
+    bigLatency.innerHTML = hasActiveMetrics ? `${activeData.latency} <em>ms</em>` : '— <em>ms</em>';
+  }
+  if (bigJitter) {
+    bigJitter.innerHTML = hasActiveMetrics ? `${activeData.jitter} <em>ms</em>` : '— <em>ms</em>';
+  }
+  if (bigLoss) {
+    bigLoss.innerHTML = hasActiveMetrics ? `${activeData.loss}<em>%</em>` : '—<em>%</em>';
+  }
+
+  const chartSvg = document.querySelector('.chart');
+  if (chartSvg) {
+    const activeBuf = state.network ? state.perAdapterBuffers?.[state.network] : null;
+    const values = activeBuf && typeof activeBuf.getValues === 'function' ? activeBuf.getValues() : [];
+    updateLivePerformanceChart(chartSvg, values);
+  }
 
   // Update activity log list
   renderDashboardActivity(state);

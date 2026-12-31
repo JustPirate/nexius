@@ -156,13 +156,13 @@ pub fn generate_explanation(
                 format!("{} Mbps", throughput_mbps)
             };
             format!(
-                "{} has the highest sample throughput at {}. This favors downloads and high-throughput tasks over minimum ping.",
+                "{} has the highest measured throughput at {}. This favors downloads and high-throughput tasks over minimum ping.",
                 winner_name, speed_str
             )
         }
         RouteGoal::Stability => {
             format!(
-                "{} has the best sample stability score from jitter and packet-loss measurements.",
+                "{} has the best measured stability score from jitter and packet-loss measurements.",
                 winner_name
             )
         }
@@ -174,7 +174,7 @@ pub fn generate_explanation(
         }
         RouteGoal::Latency | RouteGoal::LowestLatency => {
             format!(
-                "{} has the strongest latency-first score: {:.1} ms RTT, {:.1} ms jitter and {:.1}% sample loss.",
+                "{} has the strongest latency-first score: {:.1} ms RTT, {:.1} ms jitter and {:.1}% measured loss.",
                 winner_name, rtt, jitter, loss
             )
         }
@@ -193,7 +193,7 @@ pub fn generate_candidate_rationale(
 ) -> String {
     let route_goal = goal.into_route_goal();
     match route_goal {
-        RouteGoal::Throughput => format!("{} has {} Mbps sample throughput.", name, speed),
+        RouteGoal::Throughput => format!("{} has {} Mbps measured throughput.", name, speed),
         RouteGoal::Stability => format!(
             "{} stability score is {} based on {:.1} ms jitter and {:.1}% loss.",
             name, score, jitter, loss
@@ -415,7 +415,7 @@ impl RouteOptimizerEngine {
             .get_or_init(|| {
                 Arc::new(Self {
                     app_handle: RwLock::new(None),
-                    daemon: RwLock::new(AutoRoutingDaemon::new("Ethernet".to_string())),
+                    daemon: RwLock::new(AutoRoutingDaemon::new(String::new())),
                     current_goal: RwLock::new(RouteGoal::Latency),
                     auto_routing_enabled: AtomicBool::new(true),
                 })
@@ -430,6 +430,28 @@ impl RouteOptimizerEngine {
     pub async fn set_app_handle(&self, handle: tauri::AppHandle) {
         let mut guard = self.app_handle.write().await;
         *guard = Some(handle);
+    }
+
+    /// Reconciles the active adapter against newly enumerated adapters when empty or absent.
+    pub async fn reconcile_adapters(&self, adapters: &[AdapterInfo]) {
+        let mut daemon = self.daemon.write().await;
+        for ad in adapters {
+            daemon.set_link_carrier(&ad.name, ad.is_up);
+        }
+        let matched_name = if daemon.active_adapter.is_empty() {
+            None
+        } else {
+            adapters
+                .iter()
+                .find(|a| a.name == daemon.active_adapter || a.id == daemon.active_adapter)
+                .map(|a| a.name.clone())
+        };
+        if let Some(canonical_name) = matched_name {
+            daemon.active_adapter = canonical_name;
+        } else {
+            daemon.active_adapter = select_default_adapter_name(adapters);
+            daemon.candidate_advantage_start = None;
+        }
     }
 
     pub fn set_auto_routing(&self, enabled: bool) {
@@ -492,6 +514,12 @@ impl RouteOptimizerEngine {
                 return;
             }
 
+            if daemon.active_adapter.is_empty()
+                || !adapters.iter().any(|a| a.name == daemon.active_adapter)
+            {
+                daemon.active_adapter = select_default_adapter_name(&adapters);
+            }
+
             let mut scores = HashMap::new();
             for ad in &adapters {
                 if let Some(m) = metrics.get(&ad.name) {
@@ -540,7 +568,7 @@ impl RouteOptimizerEngine {
         if let Err(e) = net_mgr.set_interface_metric(new_adapter, 5).await {
             log::error!("Failed to assign preferred metric 5 to {new_adapter}: {e}");
         }
-        if old_adapter != new_adapter {
+        if !old_adapter.is_empty() && old_adapter != new_adapter {
             if let Err(e) = net_mgr.set_interface_metric(old_adapter, 25).await {
                 log::warn!("Failed to demote metric for {old_adapter}: {e}");
             }
@@ -567,6 +595,21 @@ impl RouteOptimizerEngine {
     }
 }
 
+fn select_default_adapter_name(adapters: &[AdapterInfo]) -> String {
+    adapters
+        .iter()
+        .find(|a| a.is_default.unwrap_or(false))
+        .or_else(|| {
+            adapters
+                .iter()
+                .filter(|a| a.is_up)
+                .min_by_key(|a| a.current_metric)
+        })
+        .or_else(|| adapters.iter().min_by_key(|a| a.current_metric))
+        .map(|a| a.name.clone())
+        .unwrap_or_default()
+}
+
 /// Helper function to perform route evaluation on a provided set of adapters and metrics.
 pub fn evaluate_candidate_routes(
     goal: RouteGoal,
@@ -575,43 +618,67 @@ pub fn evaluate_candidate_routes(
     active_adapter_name: Option<&str>,
 ) -> OptimizationResult {
     let current_active = active_adapter_name
-        .map(|s| s.to_string())
-        .or_else(|| {
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
             adapters
                 .iter()
-                .find(|a| a.is_default.unwrap_or(false))
-                .or_else(|| adapters.iter().min_by_key(|a| a.current_metric))
+                .find(|a| a.name == s || a.id == s)
                 .map(|a| a.name.clone())
         })
-        .unwrap_or_else(|| "Ethernet".to_string());
+        .unwrap_or_else(|| select_default_adapter_name(adapters));
 
     let mut rankings = Vec::new();
     let mut scores = HashMap::new();
     let mut rationales = HashMap::new();
 
     for adapter in adapters {
-        let (rtt, jitter, loss) = if let Some(m) = metrics.get(&adapter.name) {
-            (m.latency_ms, m.jitter_ms, m.packet_loss_pct)
-        } else {
-            (20.0, 1.5, 0.0)
-        };
         let speed = adapter.link_speed_mbps;
+        if let Some(m) = metrics.get(&adapter.name) {
+            let (composite, route_score) =
+                score_composite(goal, m.latency_ms, m.jitter_ms, m.packet_loss_pct, speed);
 
-        let (composite, route_score) = score_composite(goal, rtt, jitter, loss, speed);
+            rankings.push(RouteRanking {
+                name: adapter.name.clone(),
+                score: composite,
+                latency_score: route_score.latency_score,
+                stability_score: route_score.stability_score,
+                throughput_score: route_score.throughput_score,
+            });
 
-        rankings.push(RouteRanking {
-            name: adapter.name.clone(),
-            score: composite,
-            latency_score: route_score.latency_score,
-            stability_score: route_score.stability_score,
-            throughput_score: route_score.throughput_score,
-        });
-
-        scores.insert(adapter.name.clone(), route_score);
-        rationales.insert(
-            adapter.name.clone(),
-            generate_candidate_rationale(&adapter.name, goal, composite, rtt, jitter, loss, speed),
-        );
+            scores.insert(adapter.name.clone(), route_score);
+            rationales.insert(
+                adapter.name.clone(),
+                generate_candidate_rationale(
+                    &adapter.name,
+                    goal,
+                    composite,
+                    m.latency_ms,
+                    m.jitter_ms,
+                    m.packet_loss_pct,
+                    speed,
+                ),
+            );
+        } else {
+            let zero_score = RouteScore {
+                composite: 0,
+                latency_score: 0,
+                stability_score: 0,
+                throughput_score: 0,
+            };
+            rankings.push(RouteRanking {
+                name: adapter.name.clone(),
+                score: 0,
+                latency_score: 0,
+                stability_score: 0,
+                throughput_score: 0,
+            });
+            scores.insert(adapter.name.clone(), zero_score);
+            rationales.insert(
+                adapter.name.clone(),
+                format!("{} has no measured telemetry yet.", adapter.name),
+            );
+        }
     }
 
     // Sort rankings descending with tie-breaker preferring current active
@@ -635,19 +702,31 @@ pub fn evaluate_candidate_routes(
         throughput_score: 0,
     });
 
-    let (rtt, jitter, loss, speed) = if let Some(m) = metrics.get(&winner.name) {
+    let explanation = if let Some(m) = metrics.get(&winner.name) {
         let sp = adapters
             .iter()
             .find(|a| a.name == winner.name)
             .map(|a| a.link_speed_mbps)
-            .unwrap_or(512);
-        (m.latency_ms, m.jitter_ms, m.packet_loss_pct, sp)
+            .unwrap_or(0);
+        generate_explanation(
+            &winner.name,
+            goal,
+            m.latency_ms,
+            m.jitter_ms,
+            m.packet_loss_pct,
+            sp,
+        )
+    } else if winner.name.is_empty() {
+        "No network adapters available for route evaluation.".to_string()
     } else {
-        (9.2, 1.1, 0.0, 512)
+        format!(
+            "{} has no measured telemetry yet; waiting for live probe results.",
+            winner.name
+        )
     };
-
-    let explanation = generate_explanation(&winner.name, goal, rtt, jitter, loss, speed);
-    let should_switch = winner.name != current_active;
+    let should_switch = !winner.name.is_empty()
+        && winner.name != current_active
+        && metrics.contains_key(&winner.name);
 
     OptimizationResult {
         recommended_adapter: winner.name,
@@ -714,10 +793,39 @@ mod tests {
         assert!(exp_tp2.contains("512 Mbps"));
 
         let exp_stab = generate_explanation("Wi-Fi", "stability", 15.0, 0.5, 0.0, 300);
-        assert!(exp_stab.contains("best sample stability score"));
+        assert!(exp_stab.contains("best measured stability score"));
 
         let exp_bal = generate_explanation("Ethernet", "balanced", 12.0, 1.0, 0.0, 1000);
         assert!(exp_bal.contains("combined with the current balanced weights"));
+    }
+
+    #[test]
+    fn test_evaluate_candidate_routes_unmeasured_scores_zero() {
+        let adapters = vec![AdapterInfo {
+            id: "eth0".to_string(),
+            name: "Ethernet".to_string(),
+            display_name: "Ethernet".to_string(),
+            ip_addresses: vec!["192.168.1.10".to_string()],
+            gateway: Some("192.168.1.1".to_string()),
+            is_up: true,
+            is_wireless: false,
+            link_speed_mbps: 1000,
+            current_metric: 20,
+            adapter_type: Some("Ethernet".to_string()),
+            ip_address: Some("192.168.1.10".to_string()),
+            is_active: Some(true),
+            is_default: Some(true),
+        }];
+        let metrics = HashMap::new();
+        let res = evaluate_candidate_routes(RouteGoal::Latency, &adapters, &metrics, None);
+        assert_eq!(res.rankings.len(), 1);
+        assert_eq!(res.rankings[0].score, 0);
+        assert_eq!(res.rankings[0].latency_score, 0);
+        assert_eq!(res.rankings[0].stability_score, 0);
+        assert_eq!(res.rankings[0].throughput_score, 0);
+        assert!(!res.should_switch);
+        assert!(res.explanation.contains("no measured telemetry yet"));
+        assert!(res.rationales["Ethernet"].contains("no measured telemetry yet"));
     }
 
     #[test]
